@@ -43,6 +43,10 @@ This project replaces SFA1's stock halfword-LZSS decompressor (`0x80152d98`) wit
   - Decodes `[u16 n_tiles][u8 len][DSM1 bitstream]...` directly to the destination sprite buffer using a scratchpad row ring (`0x1f8003f0`), then applies word-at-a-time H-flip and 128-byte-row V-flip (`0x1f800031`).
 - **Unified Body + Projectile Model (`SLUS_001.97`)**:
   - Sets `proj_data_off[0..13]` (`0x8015a3d4`) to `0` and updates `body_tbl_off[0..13]` (`0x8015a40c`), `proj_tbl_off[0..13]` (`0x8015a444`), and the 12-byte-stride disc file table (`0x80156e80`) + ISO-9660 `CHAR/` directory entries in place.
+- **EX Options, Built-in Achievements & Hidden Characters (`common/ex_ach/` + `asm/sfa_port.c`)**:
+  - Press **`L2 + R2`** (or **`SELECT + L2`**) at any time for the zero-VRAM GP0 overlay.
+  - **Hidden Characters Unlocked (ON by default)**: Hold `SELECT` = **Akuma**, `L1` = **M. Bison**, `R1` = **Dan** on Character Select.
+  - Includes **Infinite Super** toggle, **FPS Meter**, and **18 Built-in Achievements** with live unlock popups & scrollable viewer.
 
 ## Building
 

@@ -232,13 +232,32 @@ def main():
             patched += 1
     assert patched == 14
 
-    # Place sfa_dsm.bin in code cave 0x801d6000 and hook 0x80152d98 -> j 0x801d6000; nop
+    # Place sfa_dsm.bin in code cave 0x801d4000 and hook 0x80152d98 -> j 0x801d4000; nop
     cave_off = va2off(CODE_CAVE_VA)
     assert all(b == 0 for b in exe[cave_off : cave_off + len(dsm_code)])
     exe[cave_off : cave_off + len(dsm_code)] = dsm_code
     assert r32(HOOK_VA) == 0x27BDFFF0 and r32(HOOK_VA + 4) == 0x00804021
     w32(HOOK_VA, 0x08000000 | ((CODE_CAVE_VA & 0x0FFFFFFF) >> 2))
     w32(HOOK_VA + 4, 0x00000000)
+
+    # Inject EX Options + Built-in Achievements directly in untouched cave 0x801d4500..0x801d67ff!
+    sys.path.insert(0, os.path.join(ROOT, "common", "ex_ach"))
+    import build_ex
+    nm = PATHS["mips"] + "nm.exe"
+    ex_dst = 0x801D4500
+    ex_bin, ex_entry, ex_end = build_ex.build_ex_ach(
+        GCC, LD, OBJCOPY, nm,
+        os.path.join(ROOT, "common", "ex_ach"),
+        os.path.join(ROOT, "asm", "sfa_port.c"),
+        ex_dst, os.path.join(ROOT, "work"), tag="sfa_ex",
+    )
+    assert ex_end <= 0x801D6800, f"sfa_ex overflowed: 0x{ex_end:08x}"
+    ex_off = va2off(ex_dst)
+    assert all(b == 0 for b in exe[ex_off : ex_off + len(ex_bin)])
+    exe[ex_off : ex_off + len(ex_bin)] = ex_bin
+    # Hook PutDispEnv single caller 0x8014be0c -> jal ex_ach_putdispenv
+    assert r32(0x8014BE0C) == (0x0C000000 | ((0x8013A660 & 0x0FFFFFFF) >> 2))
+    w32(0x8014BE0C, 0x0C000000 | ((ex_entry & 0x0FFFFFFF) >> 2))
 
     # Write build/sfa_fast.bin + .cue
     os.makedirs(BUILD_DIR, exist_ok=True)
