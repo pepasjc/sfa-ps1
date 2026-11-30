@@ -53,6 +53,31 @@ static int ach_is_unlocked(uint8_t i) {
     return (g_ach_bits[i >> 3] >> (i & 7u)) & 1;
 }
 
+uint8_t ex_ach_is_unlocked(uint8_t idx) {
+    if (idx >= port_ach_count || idx >= MAX_ACHS) return 0u;
+    return (uint8_t)ach_is_unlocked(idx);
+}
+
+uint8_t ex_ach_get_opt(uint8_t opt_id) {
+    switch (opt_id) {
+        case EX_OPT_HIDDEN:   return g_opt_hidden;
+        case EX_OPT_INFSUPER: return g_opt_infsuper;
+        case EX_OPT_POPUPS:   return g_opt_popups;
+        case EX_OPT_FPS:      return g_opt_fps;
+        default:              return 0u;
+    }
+}
+
+void ex_ach_set_opt(uint8_t opt_id, uint8_t val) {
+    val = (val != 0u) ? 1u : 0u;
+    switch (opt_id) {
+        case EX_OPT_HIDDEN:   g_opt_hidden   = val; break;
+        case EX_OPT_INFSUPER: g_opt_infsuper = val; break;
+        case EX_OPT_POPUPS:   g_opt_popups   = val; break;
+        case EX_OPT_FPS:      g_opt_fps      = val; break;
+    }
+}
+
 void ex_ach_unlock(uint8_t idx) {
     if (idx >= port_ach_count || idx >= MAX_ACHS) return;
     if (ach_is_unlocked(idx)) return;
@@ -98,7 +123,20 @@ static void count_ach_totals(uint32_t *out_cnt, uint32_t *out_pts, uint32_t *out
     *out_max_pts = mp;
 }
 
+void ex_ach_get_totals(uint32_t *out_cnt, uint32_t *out_pts, uint32_t *out_max_pts) {
+    count_ach_totals(out_cnt, out_pts, out_max_pts);
+}
+
+__attribute__((weak)) uint8_t port_in_native_menu(void) {
+    return 0u;
+}
+
 static void handle_ui_input(uint16_t pad, uint16_t nw) {
+    /* Never open the fallback OSD box while the game's native menu is handling EX/ACH */
+    if (port_in_native_menu()) {
+        g_ui_mode = 0u;
+        return;
+    }
     /* L2 + R2 (or SELECT + L2) toggles EX OPTIONS */
     int combo_now  = ((pad & (PAD_L2 | PAD_R2)) == (PAD_L2 | PAD_R2)) ||
                      ((pad & (PAD_SELECT | PAD_L2)) == (PAD_SELECT | PAD_L2));

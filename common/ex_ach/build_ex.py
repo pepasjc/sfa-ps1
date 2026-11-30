@@ -178,6 +178,12 @@ def make_copy_stub(src_va: int, dst_va: int, img_len: int, bss_end_va: int, orig
             0x152B0000 | ((-3) & 0xFFFF), # bne $t1, $t3, zero_loop
             0x00000000,            # nop
         ]
+    # Flush PS1 I-cache via BIOS A(44h) FlushCache() before jumping to orig_pc0
+    # (essential on real PS1 / MiSTer FPGA hardware after relocating code to RAM!)
+    ins += [
+        0x0C000028,                # jal   0x800000A0
+        0x34090044,                # ori   $t1, $zero, 0x44  (FlushCache)
+    ]
     # j orig_pc0; nop
     ins += [
         0x08000000 | ((orig_pc0 & 0x0FFFFFFF) >> 2),
