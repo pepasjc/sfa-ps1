@@ -195,6 +195,7 @@ def main():
 
     chr_updates: dict[str, tuple[int, bytes]] = {}
     lba_new_meta: dict[int, tuple[int, int]] = {}
+    new_char_offs: dict[int, tuple[int, int]] = {}
     tot_old = tot_new = 0
 
     for i, full in enumerate(chrs):
@@ -209,6 +210,7 @@ def main():
         assert len(new_chr) <= old_sz, f"{fname} grew!"
         chr_updates[fname] = (lba, new_chr)
         lba_new_meta[lba] = (len(new_chr), struct.unpack_from("<I", new_chr, 0)[0])
+        new_char_offs[i] = (new_bt, new_pt)
 
         # Update SLUS_001.97 per-char offsets (proj_data_off = 0 so body & proj share DSM1 model @ 0!)
         w32(PROJ_DATA_VA + i * 4, 0)
@@ -240,24 +242,53 @@ def main():
     w32(HOOK_VA, 0x08000000 | ((CODE_CAVE_VA & 0x0FFFFFFF) >> 2))
     w32(HOOK_VA + 4, 0x00000000)
 
-    # Inject EX Options + Built-in Achievements directly in untouched cave 0x801d4500..0x801d67ff!
+    # Inject EX Options + Built-in Achievements safely at 0x801d6800 (zero-ref RAM gap
+    # 0x801d6300..0x801dce00, completely outside live SFA1 BSS 0x801d5ea0..0x801d62b0!).
+    # Payload rides in SLUS_001.97's unused zero gap 0x80142800..0x80146700 and is copied
+    # to 0x801d6800 (and source zeroed back) by a 18-insn boot stub at 0x801d6300.
     sys.path.insert(0, os.path.join(ROOT, "common", "ex_ach"))
     import build_ex
     nm = PATHS["mips"] + "nm.exe"
-    ex_dst = 0x801D4500
+    ex_src = 0x80142800
+    ex_dst = 0x801D6800
+    stub_va = 0x801D6300
     ex_bin, ex_entry, ex_end = build_ex.build_ex_ach(
         GCC, LD, OBJCOPY, nm,
         os.path.join(ROOT, "common", "ex_ach"),
         os.path.join(ROOT, "asm", "sfa_port.c"),
         ex_dst, os.path.join(ROOT, "work"), tag="sfa_ex",
     )
-    assert ex_end <= 0x801D6800, f"sfa_ex overflowed: 0x{ex_end:08x}"
-    ex_off = va2off(ex_dst)
-    assert all(b == 0 for b in exe[ex_off : ex_off + len(ex_bin)])
-    exe[ex_off : ex_off + len(ex_bin)] = ex_bin
+    assert len(ex_bin) <= (0x80146700 - ex_src), f"sfa_ex image too big for staging: {len(ex_bin)} B"
+    assert ex_end <= 0x801DC000, f"sfa_ex overflowed RAM gap: 0x{ex_end:08x}"
+    src_off = va2off(ex_src)
+    assert all(b == 0 for b in exe[src_off : src_off + len(ex_bin)])
+    exe[src_off : src_off + len(ex_bin)] = ex_bin
+
+    orig_pc0 = struct.unpack_from("<I", exe, 0x10)[0]
+    assert orig_pc0 == 0x801289E4, f"Unexpected pc0: 0x{orig_pc0:08x}"
+    stub = build_ex.make_copy_stub(ex_src, ex_dst, len(ex_bin), ex_end, orig_pc0)
+    stub_off = va2off(stub_va)
+    assert all(b == 0 for b in exe[stub_off : stub_off + len(stub)])
+    exe[stub_off : stub_off + len(stub)] = stub
+    struct.pack_into("<I", exe, 0x10, stub_va)
+
     # Hook PutDispEnv single caller 0x8014be0c -> jal ex_ach_putdispenv
     assert r32(0x8014BE0C) == (0x0C000000 | ((0x8013A660 & 0x0FFFFFFF) >> 2))
     w32(0x8014BE0C, 0x0C000000 | ((ex_entry & 0x0FFFFFFF) >> 2))
+
+    # Update BIN/DEMO.BIN's 5 hardcoded attract-mode CHR pointer tables at 0xc320..0xc370
+    # (PL00 Ryu, PL01 Ken, PL03 Charlie, PL04 Adon, PL07 Guy; base = 0x8006a0a8).
+    # Without this, attract mode reads stale stock body_tbl/proj_tbl pointers past DSM1 EOF and freezes!
+    demo_lba, demo_sz = fmap["BIN/DEMO.BIN"]
+    demo = bytearray(d.read(demo_lba, demo_sz))
+    demo_chars = [0, 1, 3, 4, 7]
+    for k, ci in enumerate(demo_chars):
+        off = 0xC320 + k * 16
+        base = struct.unpack_from("<I", demo, off)[0]
+        assert base == 0x8006A0A8, f"Unexpected DEMO.BIN base @ 0x{off:x}: 0x{base:08x}"
+        new_bt, new_pt = new_char_offs[ci]
+        struct.pack_into("<4I", demo, off, base, base, base + new_bt, base + new_pt)
+    print(f"[demo] Patched BIN/DEMO.BIN 5 attract-mode CHR tables (PL00/01/03/04/07 @ 0xc320..0xc370)")
 
     # Write build/sfa_fast.bin + .cue
     os.makedirs(BUILD_DIR, exist_ok=True)
@@ -269,6 +300,7 @@ def main():
 
     with open(out_bin, "r+b") as f:
         psx_disc.write_file_sectors(f, exe_lba, bytes(exe))
+        psx_disc.write_file_sectors(f, demo_lba, bytes(demo))
         dir_updates = {}
         for fname, (lba, new_chr) in chr_updates.items():
             psx_disc.write_file_sectors(f, lba, new_chr)

@@ -1,14 +1,31 @@
 /* sfa_port.c: Street Fighter Alpha 1 (PS1, SLUS_001.97) EX Options + Built-in Achievements port. */
 #include "ex_ach.h"
 
-#define ORIG_PUTDISPENV 0x8013A660u
-#define ORIG_DRAWSYNC   0x80139E94u
-#define PAD1_ADDR       0x8019279Eu  /* raw InitPAD buffer (~pad1, exact PAD_* bit order!) */
-#define P1_HP_ADDR      0x8018710Cu
-#define P2_HP_ADDR      0x801873D4u
-#define P1_SUP_ADDR     0x8018717Eu
-#define P2_SUP_ADDR     0x80187446u
-#define P1_CHR_ADDR     0x801870F8u
+#define ORIG_PUTDISPENV    0x8013A660u
+#define ORIG_DRAWSYNC      0x80139E94u
+#define SFA_SFX_FN         0x80148DCCu
+#define PAD1_ADDR          0x8019279Eu  /* raw InitPAD buffer (~pad1, exact PAD_* bit order!) */
+
+/* Verified SFA1 battle & mode state addresses (SLUS_001.97) */
+#define DEMO_FLAG_ADDR     0x8018705Du  /* 0 = real gameplay, 1 = attract/demo/title/menu */
+#define GAME_ACTIVE_ADDR   0x80187085u  /* 1 = active game mode (Arcade/Versus/Training/Dramatic) */
+#define BATTLE_ACTIVE_ADDR 0x8018708Au  /* 1 = in active battle (0 in attract/menu/charsel) */
+#define TRAINING_FLAG_ADDR 0x8018709Cu  /* 1 = Training Mode */
+#define P1_HP_ADDR         0x8018710Cu
+#define P2_HP_ADDR         0x801873D4u
+#define P1_SUP_ADDR        0x8018717Eu
+#define P2_SUP_ADDR        0x80187446u
+#define P1_CHR_ADDR        0x80187162u  /* real P1 character ID (0=Ryu..9=Rose,10=Bison,11=Akuma,12=Dan) */
+
+/* Mode Select overlay (DEMO.BIN) state table & helpers */
+#define MS_TBL_0           0x800F79B4u  /* state 0: 0x800EE9F4 (init) */
+#define MS_TBL_1           0x800F79B8u  /* state 1: 0x800EEA68 (active input loop) */
+#define MS_INIT_FN         0x800EE9F4u
+#define MS_INPUT_FN        0x800EEA68u
+#define MS_REDRAW_FN       0x800EF238u  /* redraw(sel): 0..5 highlights row, 0xFF unhighlights all */
+#define MS_CURSOR_ADDR     0x80102354u  /* native Mode Select cursor (0..5) */
+#define MS_P1_EDGE_ADDR    0x8018F12Au  /* SFA1 edge-triggered pad: 0x1000=UP, 0x4000=DN, 0x0840=ST|X */
+#define MS_P2_EDGE_ADDR    0x8018F136u
 
 const char port_game_title[] = "SFA1 FAST-LOAD";
 const char port_card_file[]  = "bu00:BASLUS-00197ACH";
@@ -39,6 +56,89 @@ static uint32_t s_vblanks;
 static uint16_t s_prev_p2_hp;
 static uint8_t  s_in_round;
 
+/* Mode Select integration state */
+static uint8_t  s_modesel_alive;  /* >0 while Mode Select screen is active */
+static uint8_t  s_ex_cursor;      /* 0 = native 0..5, 1 = EX OPTIONS, 2 = ACHIEVEMENTS */
+static uint8_t  s_close_guard;    /* cooldown frames after closing EX/ACH overlay */
+
+/* Safe SELECT-only hidden character state (never hijacks L1/R1!) */
+static uint8_t  s_hidden_pick;    /* 0 = OFF, 1 = AKUMA (11), 2 = M.BISON (10), 3 = DAN (12) */
+static uint8_t  s_sel_prev;       /* previous PAD_SELECT state for rising-edge detection */
+static uint8_t  s_in_charsel;     /* 1 while on Character Select */
+
+static void sfa_sfx(int id) {
+    ((void (*)(int, int, int))SFA_SFX_FN)(0, id, 0);
+}
+
+static void sfa_modesel_redraw(int sel) {
+    ((void (*)(int))MS_REDRAW_FN)(sel);
+}
+
+static void sfa_modesel_hook(void) {
+    s_modesel_alive = 2u;
+
+    if (ex_ach_is_open()) {
+        s_close_guard = 6u;
+        return;
+    }
+    if (s_close_guard > 0u) {
+        s_close_guard--;
+        return;
+    }
+
+    uint16_t edge = (uint16_t)(*(volatile uint16_t *)MS_P1_EDGE_ADDR |
+                               *(volatile uint16_t *)MS_P2_EDGE_ADDR);
+    volatile uint8_t *cur = (volatile uint8_t *)MS_CURSOR_ADDR;
+
+    if (s_ex_cursor == 0u) {
+        if ((edge & 0x4000u) && *cur == 5u) {
+            /* DOWN from BACKUP -> EX OPTIONS */
+            s_ex_cursor = 1u;
+            sfa_modesel_redraw(0xFF);
+            sfa_sfx(0x32);
+            return;
+        }
+        if ((edge & 0x1000u) && *cur == 0u) {
+            /* UP from ARCADE MODE -> ACHIEVEMENTS */
+            s_ex_cursor = 2u;
+            sfa_modesel_redraw(0xFF);
+            sfa_sfx(0x32);
+            return;
+        }
+        ((void (*)(void))MS_INPUT_FN)();
+        return;
+    }
+
+    /* Cursor is on EX OPTIONS (1) or ACHIEVEMENTS (2) */
+    if (edge & 0x0840u) {
+        /* START or CROSS -> open EX OPTIONS / ACHIEVEMENTS directly */
+        sfa_sfx(0x82);
+        ex_ach_open(s_ex_cursor);
+        return;
+    }
+    if (edge & 0x4000u) {
+        if (s_ex_cursor == 1u) {
+            s_ex_cursor = 2u;
+            sfa_sfx(0x32);
+        } else {
+            s_ex_cursor = 0u;
+            *cur = 0u;
+            sfa_modesel_redraw(0);
+            sfa_sfx(0x32);
+        }
+    } else if (edge & 0x1000u) {
+        if (s_ex_cursor == 2u) {
+            s_ex_cursor = 1u;
+            sfa_sfx(0x32);
+        } else {
+            s_ex_cursor = 0u;
+            *cur = 5u;
+            sfa_modesel_redraw(5);
+            sfa_sfx(0x32);
+        }
+    }
+}
+
 void port_orig_putdispenv(psx_dispenv_t *env) {
     ((void (*)(psx_dispenv_t *))ORIG_PUTDISPENV)(env);
 }
@@ -55,29 +155,97 @@ uint16_t port_read_pad(void) {
     return (uint16_t)(~(*(volatile uint16_t *)PAD1_ADDR));
 }
 
+uint8_t port_need_osd(void) {
+    return (s_modesel_alive > 0u) || (s_in_charsel && s_hidden_pick != 0u);
+}
+
+void port_draw_osd(int dw, int dh) {
+    (void)dh;
+    if (s_modesel_alive > 0u) {
+        /* Draw EX OPTIONS & ACHIEVEMENTS integrated directly under BACKUP on MODE SELECT */
+        int cx = dw / 2;
+        int x1 = cx - 30;  /* "EX OPTIONS" = 10 chars * 6px = 60px */
+        int x2 = cx - 36;  /* "ACHIEVEMENTS" = 12 chars * 6px = 72px */
+        int y1 = 206;
+        int y2 = 220;
+
+        uint32_t c1 = (s_ex_cursor == 1u) ? 0x30C8FFu : 0xB8B8C8u;
+        uint32_t c2 = (s_ex_cursor == 2u) ? 0x30C8FFu : 0xB8B8C8u;
+
+        if (s_ex_cursor == 1u) {
+            osd_text(x1 - 12, y1, ">", 0x40F0FFu);
+            osd_text(x1 + 66, y1, "<", 0x40F0FFu);
+        }
+        if (s_ex_cursor == 2u) {
+            osd_text(x2 - 12, y2, ">", 0x40F0FFu);
+            osd_text(x2 + 78, y2, "<", 0x40F0FFu);
+        }
+        osd_text(x1, y1, "EX OPTIONS", c1);
+        osd_text(x2, y2, "ACHIEVEMENTS", c2);
+    } else if (s_in_charsel && s_hidden_pick != 0u) {
+        static const char *const hnames[4] = {
+            "", "HIDDEN: AKUMA (SEL)", "HIDDEN: M.BISON (SEL)", "HIDDEN: DAN (SEL)"
+        };
+        int bx = (dw - 144) / 2;
+        if (bx < 4) bx = 4;
+        osd_box(bx, 6, 144, 13, 0x30D0FFu);
+        osd_text(bx + 8, 9, hnames[s_hidden_pick], 0x40F0FFu);
+    }
+}
+
 void port_tick(uint8_t hidden_on, uint8_t inf_super_on, uint8_t ach_enabled) {
+    /* Dynamically install Mode Select hook whenever DEMO.BIN is loaded */
+    if (*(volatile uint32_t *)MS_TBL_0 == MS_INIT_FN &&
+        *(volatile uint32_t *)MS_TBL_1 == MS_INPUT_FN) {
+        *(volatile uint32_t *)MS_TBL_1 = (uint32_t)sfa_modesel_hook;
+    }
+    if (s_modesel_alive > 0u) {
+        s_modesel_alive--;
+        if (s_modesel_alive == 0u) s_ex_cursor = 0u;
+    }
+
+    uint8_t demo          = *(volatile uint8_t *)DEMO_FLAG_ADDR;
+    uint8_t game_active   = *(volatile uint8_t *)GAME_ACTIVE_ADDR;
+    uint8_t battle_active = *(volatile uint8_t *)BATTLE_ACTIVE_ADDR;
+    uint8_t training      = *(volatile uint8_t *)TRAINING_FLAG_ADDR;
+
     volatile uint16_t *p1_hp  = (volatile uint16_t *)P1_HP_ADDR;
     volatile uint16_t *p2_hp  = (volatile uint16_t *)P2_HP_ADDR;
     volatile uint16_t *p1_sup = (volatile uint16_t *)P1_SUP_ADDR;
     volatile uint16_t *p2_sup = (volatile uint16_t *)P2_SUP_ADDR;
     uint16_t hp1 = *p1_hp;
     uint16_t hp2 = *p2_hp;
-    int in_battle = (hp1 <= 144u && hp2 <= 144u && (hp1 > 0u || hp2 > 0u));
 
-    /* Hidden Characters: hold SELECT=Akuma, L1=M.Bison, R1=Dan on char select */
-    if (hidden_on && !in_battle) {
-        uint16_t p = port_read_pad();
-        if (p & PAD_SELECT)     *(volatile uint8_t *)P1_CHR_ADDR = 10u;
-        else if (p & PAD_L1)    *(volatile uint8_t *)P1_CHR_ADDR = 9u;
-        else if (p & PAD_R1)    *(volatile uint8_t *)P1_CHR_ADDR = 11u;
+    /* STRICT real-gameplay gate: NEVER fires during attract/demo, title, or menu! */
+    int real_game   = (demo == 0u && game_active == 1u);
+    int real_battle = (real_game && battle_active == 1u &&
+                       hp1 <= 144u && hp2 <= 144u && (hp1 > 0u || hp2 > 0u));
+    s_in_charsel = (uint8_t)(real_game && battle_active == 0u);
+
+    /* Safe SELECT-only hidden characters on Character Select (NO L1/R1 hijacking!) */
+    if (hidden_on && s_in_charsel && !ex_ach_is_open()) {
+        uint8_t sel_now = (uint8_t)((port_read_pad() & PAD_SELECT) != 0u);
+        if (sel_now && !s_sel_prev) {
+            s_hidden_pick = (uint8_t)((s_hidden_pick + 1u) & 3u);
+        }
+        s_sel_prev = sel_now;
+        if (s_hidden_pick != 0u) {
+            static const uint8_t hids[4] = { 0u, 2u, 10u, 12u }; /* Akuma=2, M.Bison=10, Dan=12 */
+            *(volatile uint8_t *)P1_CHR_ADDR = hids[s_hidden_pick];
+        }
+    } else {
+        s_sel_prev = 0u;
+        if (!s_in_charsel) s_hidden_pick = 0u;
     }
 
-    if (inf_super_on && in_battle) {
+    if (inf_super_on && real_battle) {
         *p1_sup = 144u;
         *p2_sup = 144u;
     }
 
-    if (!ach_enabled || !in_battle) {
+    /* Achievements: strictly gated on real non-training battle (ZERO attract/demo unlocks!) */
+    if (!ach_enabled || !real_battle || training != 0u) {
+        s_in_round = 0u;
         s_prev_p2_hp = hp2;
         return;
     }
@@ -95,8 +263,8 @@ void port_tick(uint8_t hidden_on, uint8_t inf_super_on, uint8_t ach_enabled) {
             if (hp1 < 25u)   ex_ach_unlock(5);
             uint8_t cid = *(volatile uint8_t *)P1_CHR_ADDR;
             static const uint8_t cmap[][2] = {
-                {0,6},{1,7},{2,8},{12,8},{3,9},{4,10},{5,11},
-                {7,12},{8,13},{13,14},{10,15},{9,16},{11,17}
+                {0,6},{1,7},{4,8},{3,9},{5,10},{8,11},
+                {7,12},{9,13},{11,14},{2,15},{10,16},{12,17}
             };
             for (unsigned i = 0; i < sizeof(cmap)/2; i++) {
                 if (cmap[i][0] == cid) { ex_ach_unlock(cmap[i][1]); break; }

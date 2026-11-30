@@ -41,12 +41,12 @@ This project replaces SFA1's stock halfword-LZSS decompressor (`0x80152d98`) wit
   - Hooks `SLUS_001.97`'s sole sprite decompressor at `0x80152d98` (caller `0x80152774`).
   - Checks `*(u32*)(CHR_base) == 'DSM1'`; non-`DSM1` data seamlessly falls back to the stock LZSS decoder at `0x80152da0`.
   - Decodes `[u16 n_tiles][u8 len][DSM1 bitstream]...` directly to the destination sprite buffer using a scratchpad row ring (`0x1f8003f0`), then applies word-at-a-time H-flip and 128-byte-row V-flip (`0x1f800031`).
-- **Unified Body + Projectile Model (`SLUS_001.97`)**:
-  - Sets `proj_data_off[0..13]` (`0x8015a3d4`) to `0` and updates `body_tbl_off[0..13]` (`0x8015a40c`), `proj_tbl_off[0..13]` (`0x8015a444`), and the 12-byte-stride disc file table (`0x80156e80`) + ISO-9660 `CHAR/` directory entries in place.
+- **Unified Body + Projectile Model (`SLUS_001.97` + `BIN/DEMO.BIN`)**:
+  - Sets `proj_data_off[0..13]` (`0x8015a3d4`) to `0` and updates `body_tbl_off[0..13]` (`0x8015a40c`), `proj_tbl_off[0..13]` (`0x8015a444`), the 12-byte-stride disc file table (`0x80156e80`), `BIN/DEMO.BIN`'s 5 attract-mode CHR tables (`0xc320..0xc370`), and ISO-9660 `CHAR/` directory entries in place.
 - **EX Options, Built-in Achievements & Hidden Characters (`common/ex_ach/` + `asm/sfa_port.c`)**:
-  - Press **`L2 + R2`** (or **`SELECT + L2`**) at any time for the zero-VRAM GP0 overlay.
-  - **Hidden Characters Unlocked (ON by default)**: Hold `SELECT` = **Akuma**, `L1` = **M. Bison**, `R1` = **Dan** on Character Select.
-  - Includes **Infinite Super** toggle, **FPS Meter**, and **18 Built-in Achievements** with live unlock popups & scrollable viewer.
+  - **Integrated directly into SFA1's Main Menu (`MODE SELECT`)**: navigate cleanly to **`EX OPTIONS`** or **`ACHIEVEMENTS`** right below `BACKUP` (or press **`L2 + R2`** / **`SELECT + L2`** anytime).
+  - **Safe Hidden Characters (ON by default)**: Tap **`SELECT`** on Character Select to cycle **Akuma**, **M. Bison**, and **Dan** (never hijacks L1/R1 Heavy Punch / Heavy Kick).
+  - Includes **Infinite Super** toggle, **FPS Meter**, and **18 Built-in Achievements** strictly gated to real non-training gameplay (zero attract-mode unlocks), relocated cleanly to `0x801d6800` via a boot copy stub (zero collision with live BSS) and using real-hardware-safe `GPUSTAT` bit 26 polling.
 
 ## Building
 
