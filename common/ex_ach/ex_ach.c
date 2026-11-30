@@ -42,7 +42,9 @@ static uint8_t  g_pop_q[POP_QSIZE];
 static uint8_t  g_pop_head, g_pop_tail;
 static uint8_t  g_pop_active;
 static uint8_t  g_pop_idx;
+static uint8_t  g_pop_first;
 static uint16_t g_pop_timer;
+static char     g_pop_body[40];
 
 /* FPS meter state */
 static uint32_t g_last_vb;
@@ -131,6 +133,11 @@ __attribute__((weak)) uint8_t port_in_native_menu(void) {
     return 0u;
 }
 
+__attribute__((weak)) uint8_t port_native_popup(uint8_t active, const char *head, const char *body, uint8_t first) {
+    (void)active; (void)head; (void)body; (void)first;
+    return 0u;
+}
+
 static void handle_ui_input(uint16_t pad, uint16_t nw) {
     /* Never open the fallback OSD box while the game's native menu is handling EX/ACH */
     if (port_in_native_menu()) {
@@ -161,18 +168,17 @@ static void handle_ui_input(uint16_t pad, uint16_t nw) {
     }
 
     if (g_ui_mode == 1u) {
-        /* EX OPTIONS menu: 6 rows (0..5) */
-        if (act & PAD_UP)   g_ex_sel = (g_ex_sel == 0u) ? 5u : (uint8_t)(g_ex_sel - 1u);
-        if (act & PAD_DOWN) g_ex_sel = (g_ex_sel >= 5u) ? 0u : (uint8_t)(g_ex_sel + 1u);
+        /* EX OPTIONS quick overlay: 5 rows (0..4) */
+        if (act & PAD_UP)   g_ex_sel = (g_ex_sel == 0u) ? 4u : (uint8_t)(g_ex_sel - 1u);
+        if (act & PAD_DOWN) g_ex_sel = (g_ex_sel >= 4u) ? 0u : (uint8_t)(g_ex_sel + 1u);
         if (nw & PAD_TRI) { g_ui_mode = 0u; return; }
         if (nw & (PAD_LEFT | PAD_RIGHT | PAD_CROSS | PAD_CIR)) {
             switch (g_ex_sel) {
                 case 0: g_opt_hidden   ^= 1u; break;
                 case 1: g_opt_infsuper ^= 1u; break;
-                case 2: g_ach_direct = 0u; g_ui_mode = 2u; break;
-                case 3: g_opt_popups   ^= 1u; break;
-                case 4: g_opt_fps      ^= 1u; break;
-                case 5: g_ui_mode = 0u; break;
+                case 2: g_opt_popups   ^= 1u; break;
+                case 3: g_opt_fps      ^= 1u; break;
+                case 4: g_ui_mode = 0u; break;
             }
         }
     } else if (g_ui_mode == 2u) {
@@ -199,28 +205,23 @@ static void handle_ui_input(uint16_t pad, uint16_t nw) {
 
 static void draw_ex_options(int dw, int dh) {
     int bx = (dw - 264) / 2;
-    int by = (dh - 132) / 2;
+    int by = (dh - 118) / 2;
     if (bx < 8) bx = 8;
     if (by < 8) by = 8;
-    osd_box(bx, by, 264, 132, COL_BORDER);
+    osd_box(bx, by, 264, 118, COL_BORDER);
 
-    char buf[48], *p;
     osd_text(bx + 10, by + 8, port_game_title, COL_GOLD);
     osd_text(bx + 186, by + 8, "EX OPTIONS", COL_CYAN);
     osd_rect(bx + 8, by + 19, 248, 1, COL_BORDER, 0);
 
-    uint32_t cnt, pts, mpts;
-    count_ach_totals(&cnt, &pts, &mpts);
-
-    static const char *labels[6] = {
+    static const char *labels[5] = {
         "HIDDEN CHARACTERS",
         "INFINITE SUPER",
-        "ACHIEVEMENTS",
         "ACH POPUPS",
         "FPS METER",
         "CLOSE MENU"
     };
-    for (int i = 0; i < 6; i++) {
+    for (int i = 0; i < 5; i++) {
         int ry = by + 26 + i * 14;
         uint32_t lc = (g_ex_sel == (uint8_t)i) ? COL_YELLOW : COL_WHITE;
         if (g_ex_sel == (uint8_t)i) osd_text(bx + 8, ry, ">", COL_YELLOW);
@@ -228,21 +229,16 @@ static void draw_ex_options(int dw, int dh) {
 
         const char *val = 0;
         uint32_t vc = COL_GREEN;
-        if (i == 0) { val = g_opt_hidden ? "ON" : "OFF"; vc = g_opt_hidden ? COL_GREEN : COL_GRAY; }
+        if (i == 0)      { val = g_opt_hidden ? "ON" : "OFF";   vc = g_opt_hidden ? COL_GREEN : COL_GRAY; }
         else if (i == 1) { val = g_opt_infsuper ? "ON" : "OFF"; vc = g_opt_infsuper ? COL_YELLOW : COL_GRAY; }
-        else if (i == 2) {
-            p = osd_u32(buf, cnt); p = str_cat(p, "/"); p = osd_u32(p, port_ach_count);
-            p = str_cat(p, " ("); p = osd_u32(p, pts); str_cat(p, "P)");
-            val = buf; vc = COL_CYAN;
-        }
-        else if (i == 3) { val = g_opt_popups ? "ON" : "OFF"; vc = g_opt_popups ? COL_GREEN : COL_GRAY; }
-        else if (i == 4) { val = g_opt_fps ? "ON" : "OFF"; vc = g_opt_fps ? COL_GREEN : COL_GRAY; }
-        else { val = "[L2+R2]"; vc = COL_GRAY; }
+        else if (i == 2) { val = g_opt_popups ? "ON" : "OFF";   vc = g_opt_popups ? COL_GREEN : COL_GRAY; }
+        else if (i == 3) { val = g_opt_fps ? "ON" : "OFF";      vc = g_opt_fps ? COL_GREEN : COL_GRAY; }
+        else             { val = "[L2+R2]";                     vc = COL_GRAY; }
         osd_text(bx + 150, ry, val, vc);
     }
 
-    osd_rect(bx + 8, by + 112, 248, 1, COL_BORDER, 0);
-    osd_text(bx + 10, by + 118, "X:TOGGLE  TRI:CLOSE  L2+R2", COL_GRAY);
+    osd_rect(bx + 8, by + 98, 248, 1, COL_BORDER, 0);
+    osd_text(bx + 10, by + 104, "X:TOGGLE  TRI:CLOSE  L2+R2", COL_GRAY);
 }
 
 static void draw_achievements(int dw, int dh) {
@@ -284,25 +280,55 @@ static void draw_achievements(int dw, int dh) {
     osd_text(bx + 8, by + 153, "U/D:MOVE  L/R:PAGE  TRI:BACK", COL_GRAY);
 }
 
-static void draw_popup(int dw) {
+static int str_len_ex(const char *s) {
+    int n = 0;
+    while (s[n]) n++;
+    return n;
+}
+
+static uint8_t popup_step(void) {
+    if (!g_opt_popups || g_ui_mode != 0u || port_in_native_menu()) {
+        if (g_pop_active) {
+            g_pop_active = 0u;
+            port_native_popup(0u, 0, 0, 0u);
+        }
+        if (!g_opt_popups) g_pop_head = g_pop_tail;
+        return 0u;
+    }
     if (!g_pop_active && g_pop_head != g_pop_tail) {
         g_pop_idx = g_pop_q[g_pop_head];
         g_pop_head = (uint8_t)((g_pop_head + 1u) % POP_QSIZE);
         g_pop_active = 1u;
+        g_pop_first = 1u;
         g_pop_timer = POP_FRAMES;
+        char *p = str_cat(g_pop_body, port_achs[g_pop_idx].title);
+        p = str_cat(p, " (");
+        p = osd_u32(p, port_achs[g_pop_idx].pts);
+        str_cat(p, ")");
     }
-    if (!g_pop_active) return;
+    if (!g_pop_active) return 0u;
 
-    int bx = (dw - 220) / 2;
-    if (bx < 8) bx = 8;
-    osd_box(bx, 10, 220, 28, COL_GOLD);
-    osd_text(bx + 8, 14, "ACHIEVEMENT UNLOCKED!", COL_GOLD);
-    char buf[40], *p;
-    p = str_cat(buf, port_achs[g_pop_idx].title);
-    p = str_cat(p, " +");
-    p = osd_u32(p, port_achs[g_pop_idx].pts);
-    str_cat(p, "P");
-    osd_text(bx + 8, 25, buf, COL_WHITE);
+    if (port_native_popup(1u, "ACHIEVEMENT UNLOCKED", g_pop_body, g_pop_first)) {
+        g_pop_first = 0u;
+        if (--g_pop_timer == 0u) {
+            g_pop_active = 0u;
+            port_native_popup(0u, 0, 0, 0u);
+        }
+        return 0u;
+    }
+    g_pop_first = 0u;
+    return 1u;
+}
+
+static void draw_popup(int dw) {
+    if (!g_pop_active) return;
+    static const char head[] = "ACHIEVEMENT UNLOCKED";
+    int x1 = (dw - str_len_ex(head) * 6) / 2;
+    int x2 = (dw - str_len_ex(g_pop_body) * 6) / 2;
+    if (x1 < 4) x1 = 4;
+    if (x2 < 4) x2 = 4;
+    osd_text(x1, 14, head, COL_GOLD);
+    osd_text(x2, 24, g_pop_body, COL_WHITE);
 
     if (--g_pop_timer == 0u) g_pop_active = 0u;
 }
@@ -345,8 +371,11 @@ void ex_ach_putdispenv(psx_dispenv_t *env) {
     /* Run per-game unlock + infinite super + achievement evaluator */
     port_tick(g_opt_hidden, g_opt_infsuper, (uint8_t)(g_opt_infsuper == 0u));
 
+    /* Advance popup queue (zero DrawSync/GP0 when handled natively by the port!) */
+    uint8_t gp0_popup = popup_step();
+
     /* Draw OSD only when something needs to be rendered (zero GPU cost otherwise!) */
-    int need_osd = (g_ui_mode != 0u) || g_pop_active || (g_pop_head != g_pop_tail) || g_opt_fps || (g_hint_timer > 0u) || port_need_osd();
+    int need_osd = (g_ui_mode != 0u) || gp0_popup || g_opt_fps || (g_hint_timer > 0u) || port_need_osd();
     if (need_osd && env) {
         port_orig_drawsync(0);
         osd_begin(env);
@@ -359,7 +388,7 @@ void ex_ach_putdispenv(psx_dispenv_t *env) {
             draw_achievements(dw, dh);
         } else {
             port_draw_osd(dw, dh);
-            if (g_opt_popups) draw_popup(dw);
+            if (gp0_popup) draw_popup(dw);
             if (g_opt_fps) draw_fps(dw);
             if (g_hint_timer > 0u) {
                 g_hint_timer--;

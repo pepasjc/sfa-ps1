@@ -58,5 +58,10 @@ uint8_t  ex_ach_is_unlocked(uint8_t idx);
 void     ex_ach_get_totals(uint32_t *out_cnt, uint32_t *out_pts, uint32_t *out_max_pts);
 /* Optional port hook: return non-zero when port renders its own native Mode Select / EX menu */
 uint8_t  port_in_native_menu(void);
+/* Optional port hook: render/clear 2-line achievement popup natively (zero DrawSync/GP0 cost).
+ * active=1: draw/maintain popup (first=1 on first frame); active=0: clear popup.
+ * Return non-zero if handled natively (suppresses GP0 fallback).
+ */
+uint8_t  port_native_popup(uint8_t active, const char *head, const char *body, uint8_t first);
 /* Main PutDispEnv hook entry point */
 void     ex_ach_putdispenv(psx_dispenv_t *env);

@@ -1,6 +1,6 @@
 /* sfa_port.c: Street Fighter Alpha 1 (PS1, SLUS_001.97) EX Options + Built-in Achievements port.
  * Uses SFA1's own native Capcom tilemap font renderers (16x16 brush, 8x16 option, 8x8 arcade)
- * for MODE SELECT, EX OPTIONS, ACHIEVEMENTS, and Character Select hidden-character hints!
+ * for MODE SELECT, EX OPTIONS, ACHIEVEMENTS, and lightweight zero-DrawSync in-battle popups!
  */
 #include "ex_ach.h"
 
@@ -18,33 +18,39 @@
 #define SFA_TXT_16X16_FN   0x8014FE4Cu  /* void(int pos, const uint16_t *str, int pal) */
 #define SFA_TILEMAP_ADDR   0x80187A08u  /* 48 cols x 28 rows of uint16_t */
 
-/* Native SFA1 Mode Select / Option palette attributes */
-#define PAL_GOLD           0x0000u      /* bright orange-gold (selected item) */
-#define PAL_SILVER         0x0800u      /* crisp silver-white (unselected / active value) */
+/* Native SFA1 Mode Select / Option / Battle 8x8 palette attributes */
+#define PAL_GOLD           0x0000u      /* bright gold (selected item / popup header) */
+#define PAL_SILVER         0x0800u      /* crisp silver-white (unselected / popup title) */
 #define PAL_GREEN          0x2000u      /* bright Capcom green (headers / unlocked) */
 #define PAL_YELLOW         0xC800u      /* bright yellow-cyan (descriptions / totals) */
 #define PAL_GRAY           0xF800u      /* muted dark gray (inactive / disabled / locked) */
 
-/* Verified SFA1 battle & mode state addresses (SLUS_001.97) */
+/* Verified SFA1 battle, mode & Arcade progression addresses (SLUS_001.97) */
 #define DEMO_FLAG_ADDR     0x8018705Du  /* 0 = real gameplay, 1 = attract/demo/title/menu */
-#define GAME_ACTIVE_ADDR   0x80187085u  /* 1 = active game mode (Arcade/Versus/Training/Dramatic) */
-#define BATTLE_ACTIVE_ADDR 0x8018708Au  /* 1 = in active battle (0 in attract/menu/charsel) */
+#define GAME_ACTIVE_ADDR   0x80187085u  /* 1 = active game mode (Arcade/Versus/Training) */
+#define BATTLE_ACTIVE_ADDR 0x8018708Au  /* 1 = 1P vs CPU battle, 3 = 1P vs 2P battle, 0 = none */
+#define VERSUS_FLAG_ADDR   0x80187098u  /* 1 = Versus Mode, 0 = Arcade/Training */
 #define TRAINING_FLAG_ADDR 0x8018709Cu  /* 1 = Training Mode */
-#define P1_HP_ADDR         0x8018710Cu
+#define P1_HP_ADDR         0x8018710Cu  /* int16_t: 144 full, <= 0 (-1 overkill) on KO */
 #define P2_HP_ADDR         0x801873D4u
-#define P1_SUP_ADDR        0x8018717Eu
-#define P2_SUP_ADDR        0x80187446u
 #define P1_CHR_ADDR        0x80187162u  /* 0=Ryu,1=Ken,2=Akuma,3=Charlie,4=Chun,5=Guy,6=Sodom,7=Adon,8=Birdie,9=Rose,10=Bison,11=Sagat,12=Dan */
+#define P2_CHR_ADDR        0x8018742Au
+#define P1_SCORE_ADDR      0x80187170u  /* uint32_t binary Arcade score */
+#define P1_SUP_ADDR        0x8018717Eu  /* uint16_t Super gauge (0..144; 48/96/144 = Lv1/2/3) */
+#define P2_SUP_ADDR        0x80187446u
+#define P1_ROUNDS_ADDR     0x80187186u  /* uint8_t P1 rounds won in current match */
+#define P2_ROUNDS_ADDR     0x8018744Eu  /* uint8_t P2 rounds won in current match */
+#define P1_COMBO_ADDR      0x801871FAu  /* uint8_t live P1 combo hit counter */
+#define P1_SUPER_KO_ADDR   0x80187233u  /* uint8_t 1 on P1 Super Combo Finish KO */
+#define P1_SUPER_LV_ADDR   0x80187261u  /* uint8_t Super Combo level (0=Lv1, 1=Lv2, 2=Lv3) */
+#define ARC_STAGE_ADDR     0x8019429Eu  /* uint16_t Arcade stage (0..7 = Stages 1..8; 8 = Clear!) */
+#define OVL_SIG_ADDR       0x801DCE00u  /* Overlay load base (SELECT / ENDING / RANK / BACKUP) */
+#define OVL_ENDING_SIG     0x801DDF14u  /* Unique first word of BIN/ENDING.BIN */
 
 /* Native SFA1 scratchpad hidden-character unlock flags (checked by BIN/SELECT.BIN!) */
 #define UNLOCK_BISON_ADDR  0x1F800240u
 #define UNLOCK_AKUMA_ADDR  0x1F800241u
 #define UNLOCK_DAN_ADDR    0x1F800242u
-
-/* SELECT.BIN overlay signature & hidden roster count */
-#define SEL_SIG_ADDR       0x801E26FCu
-#define SEL_SIG_VAL        0x3C028016u
-#define SEL_HCNT_ADDR      0x801EB2A8u
 
 /* Mode Select overlay (BIN/DEMO.BIN) state table & helpers */
 #define MS_TBL_0           0x800F79B4u  /* state 0: 0x800EE9F4 (init) */
@@ -69,34 +75,65 @@
 #define EDGE_CIR           0x0020u
 #define EDGE_TRI           0x0010u
 
+/* P1 battle callout tilemap signatures on row 8 ("ALPHA COUNTER" at cols 1..13) */
+#define TM_P1_R8_C1        (SFA_TILEMAP_ADDR + (8u * 48u + 1u) * 2u)
+#define TM_P1_R8_C2        (SFA_TILEMAP_ADDR + (8u * 48u + 2u) * 2u)
+#define TM_P1_R8_C7        (SFA_TILEMAP_ADDR + (8u * 48u + 7u) * 2u)
+
 const char port_game_title[] = "SFA1 FAST-LOAD";
 const char port_card_file[]  = "bu00:BASLUS-00197ACH";
 
+/* 30-Achievement RetroAchievements SFA1 Arcade-Grade Set (400 Points total) */
 const ach_def_t port_achs[] = {
-    { "FIRST BLOOD",    "LAND A HIT IN BATTLE",       5  },
-    { "ALPHA SUPER",    "REACH LV3 SUPER GAUGE",      10 },
-    { "WARRIOR DREAM",  "DEAL 50+ DMG IN A ROUND",    5  },
-    { "KNOCKOUT!",      "KO AN OPPONENT",             10 },
-    { "PERFECT ROUND",  "WIN WITH FULL 144 HP",       15 },
-    { "COMEBACK KID",   "WIN WITH UNDER 25 HP",       15 },
-    { "HADOUKEN!",      "WIN AS RYU",                 10 },
-    { "SHORYUKEN!",     "WIN AS KEN",                 10 },
-    { "SPINNING BIRD",  "WIN AS CHUN-LI",             10 },
-    { "SONIC BOOM",     "WIN AS CHARLIE",             10 },
-    { "JAGUAR KICK",    "WIN AS ADON",                10 },
-    { "BULL HEAD",      "WIN AS BIRDIE",              10 },
-    { "BUSHINRYU",      "WIN AS GUY",                 10 },
-    { "SOUL POWER",     "WIN AS ROSE",                10 },
-    { "TIGER EMPEROR",  "WIN AS SAGAT",               10 },
-    { "RAGING DEMON",   "WIN AS AKUMA",               15 },
-    { "PSYCHO CRUSH",   "WIN AS M. BISON",            15 },
-    { "SAIKYO MASTER",  "WIN AS DAN",                 15 },
+    /* Combat, Combos & Mechanics (0..9: 120P) */
+    { "FIRST ATTACK",        "LAND THE FIRST HIT OF A ROUND",        5  },
+    { "ALPHA COUNTER",       "PERFORM AN ALPHA COUNTER",             5  },
+    { "5-HIT CHAIN COMBO",   "LAND A 5-HIT COMBO IN BATTLE",        10  },
+    { "10-HIT ALPHA COMBO",  "LAND A 10-HIT COMBO IN BATTLE",       15  },
+    { "SUPER COMBO FINISH",  "KO AN OPPONENT WITH A SUPER COMBO",   10  },
+    { "LV3 SUPER FINISH",    "KO WITH A LV3 SUPER COMBO",           15  },
+    { "PERFECT VICTORY",     "WIN A ROUND WITH FULL 144 HP",        10  },
+    { "CLUTCH COMEBACK",     "WIN A ROUND WITH UNDER 20 HP",        15  },
+    { "STRAIGHT VICTORY",    "WIN AN ARCADE MATCH 2-0",             10  },
+    { "DOUBLE PERFECT",      "WIN AN ARCADE MATCH WITH 2 PERFECTS", 25  },
+    /* Arcade Milestones, Bosses & Mastery (10..16: 135P) */
+    { "RISING CHALLENGER",   "SCORE 500,000 PTS IN ARCADE",          5  },
+    { "ALPHA FIGHTER",       "SCORE 1,000,000 PTS IN ARCADE",       15  },
+    { "WARRIOR'S DREAM",     "REACH STAGE 5 IN ARCADE MODE",        10  },
+    { "PSYCHO FALL",         "DEFEAT M. BISON IN ARCADE MODE",      15  },
+    { "SATSUI NO HADO",      "DEFEAT SECRET CHALLENGER AKUMA",      25  },
+    { "ARCADE CHAMPION",     "CLEAR ARCADE MODE WITH ANY FIGHTER",  15  },
+    { "TRUE ALPHA MASTER",   "CLEAR ARCADE MODE WITH NO CONTINUES", 50  },
+    /* All 13 Character Arcade Clears (17..29: 145P) */
+    { "WANDERING WARRIOR",   "CLEAR ARCADE MODE AS RYU",            10  },
+    { "GOODBYE!",            "CLEAR ARCADE MODE AS KEN",            10  },
+    { "FATHER!",             "CLEAR ARCADE MODE AS CHUN-LI",        10  },
+    { "SHADOWLAW'S DEMISE",  "CLEAR ARCADE MODE AS CHARLIE",        10  },
+    { "BUSHIN MASTER",       "CLEAR ARCADE MODE AS GUY",            10  },
+    { "AMERICAN DREAM",      "CLEAR ARCADE MODE AS SODOM",          10  },
+    { "JAGUAR'S FANG",       "CLEAR ARCADE MODE AS ADON",           10  },
+    { "CHAIN GANG",          "CLEAR ARCADE MODE AS BIRDIE",         10  },
+    { "SOUL ILLUSION",       "CLEAR ARCADE MODE AS ROSE",           10  },
+    { "EMPEROR'S PRIDE",     "CLEAR ARCADE MODE AS SAGAT",          10  },
+    { "MASTER OF THE FIST",  "CLEAR ARCADE MODE AS AKUMA",          15  },
+    { "PSYCHO CONQUEROR",    "CLEAR ARCADE MODE AS M. BISON",       15  },
+    { "SAIKYO CHAMPION",     "CLEAR ARCADE MODE AS DAN",            15  },
 };
 const uint8_t port_ach_count = (uint8_t)(sizeof(port_achs) / sizeof(port_achs[0]));
 
 static uint32_t s_vblanks;
-static uint16_t s_prev_p2_hp;
+static int16_t  s_prev_p2_hp;
 static uint8_t  s_in_round;
+static uint8_t  s_prev_p1_rounds;
+static uint8_t  s_prev_p2_rounds;
+static uint8_t  s_match_perfects;
+static uint8_t  s_prev_bact;
+static uint8_t  s_last_p2_chr;
+static uint16_t s_prev_stage;
+static uint8_t  s_arc_run_ok;
+static uint8_t  s_arc_clear_pend;
+static uint8_t  s_arc_clear_wait;
+static uint8_t  s_arc_cleared;
 
 /* Native Mode Select + EX Options + Achievements UI state */
 static uint8_t  s_modesel_alive;  /* >0 while Mode Select screen is active */
@@ -104,11 +141,15 @@ static uint8_t  s_ms_sub;         /* 0 = MODE SELECT, 1 = EX OPTIONS, 2 = ACHIEV
 static uint8_t  s_ms_sel;         /* 0..6 on MODE SELECT */
 static uint8_t  s_ms_drawn;       /* 1 once our 7-row MODE SELECT has been drawn */
 static uint8_t  s_ms_vs_dis;      /* cached VERSUS MODE disabled flag */
-static uint8_t  s_ex_sel;         /* 0..5 on EX OPTIONS */
+static uint8_t  s_ex_sel;         /* 0..4 on EX OPTIONS */
 static uint8_t  s_ach_sel;        /* 0..port_ach_count-1 on ACHIEVEMENTS */
 static uint8_t  s_ach_scroll;     /* top visible row on ACHIEVEMENTS */
-static uint8_t  s_ach_direct;     /* 1 = entered ACHIEVEMENTS directly from MODE SELECT */
-static uint8_t  s_hint_drawn;     /* 1 = Character Select hidden-chars hint drawn */
+
+/* Native 8x8 tilemap popup tracking (zero DrawSync, zero GP0 PIO!) */
+static uint8_t  s_pop_drawn;
+static uint8_t  s_pop_row;
+static uint8_t  s_pop_c1, s_pop_l1;
+static uint8_t  s_pop_c2, s_pop_l2;
 
 /* ---------------- Native SFA1 tilemap helpers ---------------- */
 
@@ -145,6 +186,13 @@ static int str_len(const char *s) {
     return n;
 }
 
+static void sfa_clear_popup(void) {
+    if (!s_pop_drawn) return;
+    if (s_pop_l1 > 0u) sfa_clear(s_pop_row, s_pop_c1, s_pop_l1, 1);
+    if (s_pop_l2 > 0u) sfa_clear(s_pop_row + 1, s_pop_c2, s_pop_l2, 1);
+    s_pop_drawn = 0u;
+}
+
 /* ---------------- 1. Native 7-row MODE SELECT (16x16 brush font) ---------------- */
 
 static void sfa_draw_modesel(void) {
@@ -175,26 +223,24 @@ static void sfa_draw_modesel(void) {
     s_ms_drawn = 1u;
 }
 
-/* ---------------- 2. Native EX OPTIONS page (MAIN OPTION aesthetic!) ---------------- */
+/* ---------------- 2. Native EX OPTIONS page (5 clean rows!) ---------------- */
 
 static void sfa_draw_ex_page(void) {
-    static const char *const labels[6] = {
+    static const char *const labels[5] = {
         "HIDDEN CHARS",
         "INFINITE SUPER",
         "ACHIEVEMENT POP",
         "FPS METER",
-        "ACHIEVEMENTS",
         "EXIT"
     };
-    static const char *const descs[6] = {
-        "BISON/AKUMA/DAN: PRESS DOWN ON ?",
+    static const char *const descs[5] = {
+        "UNLOCK M. BISON, AKUMA AND DAN",
         "MAX LV3 SUPER GAUGE (PAUSES ACH)",
-        "SHOW IN-GAME ACHIEVEMENT BANNER",
+        "SHOW IN-GAME ACHIEVEMENT POPUPS",
         "SHOW LIVE FRAME RATE COUNTER",
-        "VIEW ALL 18 BUILT-IN ACHIEVEMENTS",
         "RETURN TO MODE SELECT"
     };
-    static const uint8_t rows[6] = { 6, 9, 12, 15, 18, 21 };
+    static const uint8_t rows[5] = { 7, 10, 13, 16, 19 };
 
     sfa_clear(0, 0, 48, 28);
     sfa_draw_str(SFA_TXT_16X16_FN, 2, 14, "EX OPTIONS", PAL_GREEN);
@@ -204,7 +250,7 @@ static void sfa_draw_ex_page(void) {
     uint8_t pop_on = ex_ach_get_opt(EX_OPT_POPUPS);
     uint8_t fps_on = ex_ach_get_opt(EX_OPT_FPS);
 
-    for (uint8_t i = 0; i < 6u; i++) {
+    for (uint8_t i = 0; i < 5u; i++) {
         int sel = (i == s_ex_sel);
         uint16_t lpal = sel ? PAL_GOLD : PAL_SILVER;
         uint16_t on_p, off_p;
@@ -222,24 +268,13 @@ static void sfa_draw_ex_page(void) {
             on_p  = v ? (sel ? PAL_GOLD : PAL_SILVER) : PAL_GRAY;
             sfa_draw_str(SFA_TXT_8X16_FN, rows[i], 27, "OFF", off_p);
             sfa_draw_str(SFA_TXT_8X16_FN, rows[i], 33, "ON",  on_p);
-        } else if (i == 4u) {
-            uint32_t cnt, pts, mpts;
-            char buf[24], *p;
-            ex_ach_get_totals(&cnt, &pts, &mpts);
-            p = osd_u32(buf, cnt);
-            p = append_str(p, "/");
-            p = osd_u32(p, port_ach_count);
-            p = append_str(p, " (");
-            p = osd_u32(p, pts);
-            append_str(p, "P)");
-            sfa_draw_str(SFA_TXT_8X16_FN, rows[i], 27, buf, sel ? PAL_YELLOW : PAL_SILVER);
         }
     }
 
     const char *d = descs[s_ex_sel];
     int dc = (48 - str_len(d)) / 2;
     if (dc < 2) dc = 2;
-    sfa_draw_str(SFA_TXT_8X8_FN, 24, dc, d, PAL_YELLOW);
+    sfa_draw_str(SFA_TXT_8X8_FN, 23, dc, d, PAL_YELLOW);
     sfa_draw_str(SFA_TXT_8X8_FN, 26, 8, "L/R:CHANGE   X:SELECT   TRI:BACK", PAL_GRAY);
 }
 
@@ -264,7 +299,7 @@ static void sfa_draw_ach_page(void) {
     p = append_str(p, "/");
     p = osd_u32(p, mpts);
     append_str(p, " PTS");
-    sfa_draw_str(SFA_TXT_8X8_FN, 4, 26, buf, PAL_YELLOW);
+    sfa_draw_str(SFA_TXT_8X8_FN, 4, 25, buf, PAL_YELLOW);
 
     for (uint8_t r = 0; r < 8u; r++) {
         uint8_t idx = (uint8_t)(s_ach_scroll + r);
@@ -296,7 +331,7 @@ static void sfa_draw_ach_page(void) {
     p = osd_u32(buf, (uint32_t)(s_ach_sel + 1u));
     p = append_str(p, "/");
     osd_u32(p, port_ach_count);
-    sfa_draw_str(SFA_TXT_8X8_FN, 26, 38, buf, PAL_SILVER);
+    sfa_draw_str(SFA_TXT_8X8_FN, 26, 37, buf, PAL_SILVER);
 }
 
 /* ---------------- Mode Select state hooks (MS_TBL_0 & MS_TBL_1) ---------------- */
@@ -335,6 +370,7 @@ static void sfa_modesel_init_hook(void) {
         s_ms_vs_dis = (*(volatile uint8_t *)PAD1_PLUG_ADDR != 0u ||
                        *(volatile uint8_t *)PAD2_PLUG_ADDR != 0u) ? 1u : 0u;
         if (s_ms_vs_dis && s_ms_sel == 1u) s_ms_sel = 0u;
+        s_pop_drawn = 0u;
         sfa_draw_modesel();
     }
 }
@@ -358,7 +394,6 @@ static void sfa_modesel_hook(void) {
                 /* ACHIEVEMENTS */
                 sfa_sfx(0x82);
                 s_ms_sub = 2u;
-                s_ach_direct = 1u;
                 s_ach_sel = 0u;
                 s_ach_scroll = 0u;
                 sfa_draw_ach_page();
@@ -398,7 +433,7 @@ static void sfa_modesel_hook(void) {
     }
 
     if (s_ms_sub == 1u) {
-        /* EX OPTIONS native page */
+        /* EX OPTIONS native page: 5 clean rows (0..4) */
         if (edge & (EDGE_TRI | EDGE_CIR)) {
             sfa_sfx(0x32);
             s_ms_sub = 0u;
@@ -406,13 +441,13 @@ static void sfa_modesel_hook(void) {
             return;
         }
         if (edge & EDGE_UP) {
-            s_ex_sel = (s_ex_sel == 0u) ? 5u : (uint8_t)(s_ex_sel - 1u);
+            s_ex_sel = (s_ex_sel == 0u) ? 4u : (uint8_t)(s_ex_sel - 1u);
             sfa_sfx(0x32);
             sfa_draw_ex_page();
             return;
         }
         if (edge & EDGE_DOWN) {
-            s_ex_sel = (s_ex_sel >= 5u) ? 0u : (uint8_t)(s_ex_sel + 1u);
+            s_ex_sel = (s_ex_sel >= 4u) ? 0u : (uint8_t)(s_ex_sel + 1u);
             sfa_sfx(0x32);
             sfa_draw_ex_page();
             return;
@@ -422,14 +457,7 @@ static void sfa_modesel_hook(void) {
                 ex_ach_set_opt(s_ex_sel, (uint8_t)(ex_ach_get_opt(s_ex_sel) ^ 1u));
                 sfa_sfx(0x32);
                 sfa_draw_ex_page();
-            } else if (s_ex_sel == 4u && (edge & (EDGE_CROSS | EDGE_START | EDGE_RIGHT))) {
-                sfa_sfx(0x82);
-                s_ach_direct = 0u;
-                s_ms_sub = 2u;
-                s_ach_sel = 0u;
-                s_ach_scroll = 0u;
-                sfa_draw_ach_page();
-            } else if (s_ex_sel == 5u && (edge & (EDGE_CROSS | EDGE_START))) {
+            } else if (s_ex_sel == 4u && (edge & (EDGE_CROSS | EDGE_START))) {
                 sfa_sfx(0x82);
                 s_ms_sub = 0u;
                 sfa_draw_modesel();
@@ -442,13 +470,8 @@ static void sfa_modesel_hook(void) {
         /* ACHIEVEMENTS native page */
         if (edge & (EDGE_TRI | EDGE_CIR)) {
             sfa_sfx(0x32);
-            if (s_ach_direct) {
-                s_ms_sub = 0u;
-                sfa_draw_modesel();
-            } else {
-                s_ms_sub = 1u;
-                sfa_draw_ex_page();
-            }
+            s_ms_sub = 0u;
+            sfa_draw_modesel();
             return;
         }
         if (port_ach_count == 0u) return;
@@ -502,6 +525,70 @@ void port_draw_osd(int dw, int dh) {
     (void)dw; (void)dh;
 }
 
+/* Lightweight 2-line native Capcom 8x8 tilemap popup (XvSF/MvC style, ZERO DrawSync/GP0!) */
+uint8_t port_native_popup(uint8_t active, const char *head, const char *body, uint8_t first) {
+    if (!active) {
+        sfa_clear_popup();
+        return 1u;
+    }
+
+    uint8_t demo = *(volatile uint8_t *)DEMO_FLAG_ADDR;
+    uint8_t gact = *(volatile uint8_t *)GAME_ACTIVE_ADDR;
+    if (demo != 0u || gact != 1u || s_modesel_alive > 0u) {
+        s_pop_drawn = 0u;
+        return 1u;
+    }
+
+    /* Battle: rows 22..23 (above Super bar, clear of HUD/callouts).
+     * Ending: rows 2..3 (top-center, clear of bottom subtitle box).
+     */
+    uint8_t row0 = (*(volatile uint32_t *)OVL_SIG_ADDR == OVL_ENDING_SIG) ? 2u : 22u;
+    int l1 = str_len(head);
+    int l2 = str_len(body);
+    int c1 = (45 - l1) / 2;
+    int c2 = (45 - l2) / 2;
+    if (c1 < 1) c1 = 1;
+    if (c2 < 1) c2 = 1;
+
+    uint16_t probe = *(volatile uint16_t *)(SFA_TILEMAP_ADDR + ((uint32_t)row0 * 48u + (uint32_t)c1) * 2u);
+    if (first || !s_pop_drawn || row0 != s_pop_row || probe == 0u) {
+        if (s_pop_drawn && (first || row0 != s_pop_row)) {
+            sfa_clear_popup();
+        }
+        sfa_draw_str(SFA_TXT_8X8_FN, row0,     c1, head, PAL_GOLD);
+        sfa_draw_str(SFA_TXT_8X8_FN, row0 + 1, c2, body, PAL_SILVER);
+        s_pop_row   = row0;
+        s_pop_c1    = (uint8_t)c1;
+        s_pop_l1    = (uint8_t)l1;
+        s_pop_c2    = (uint8_t)c2;
+        s_pop_l2    = (uint8_t)l2;
+        s_pop_drawn = 1u;
+    }
+    return 1u;
+}
+
+static void unlock_arcade_clear(uint8_t cid) {
+    /* 15 = ARCADE CHAMPION, 16 = TRUE ALPHA MASTER (no continues), 17..29 = Character Clears */
+    ex_ach_unlock(15u);
+    if (s_arc_run_ok) ex_ach_unlock(16u);
+    static const uint8_t char_clear_map[13] = {
+        17u, /* 0: Ryu     -> WANDERING WARRIOR */
+        18u, /* 1: Ken     -> GOODBYE! */
+        27u, /* 2: Akuma   -> MASTER OF THE FIST */
+        20u, /* 3: Charlie -> SHADOWLAW'S DEMISE */
+        19u, /* 4: Chun-Li -> FATHER! */
+        21u, /* 5: Guy     -> BUSHIN MASTER */
+        22u, /* 6: Sodom   -> AMERICAN DREAM */
+        23u, /* 7: Adon    -> JAGUAR'S FANG */
+        24u, /* 8: Birdie  -> CHAIN GANG */
+        25u, /* 9: Rose    -> SOUL ILLUSION */
+        28u, /* 10: Bison  -> PSYCHO CONQUEROR */
+        26u, /* 11: Sagat  -> EMPEROR'S PRIDE */
+        29u  /* 12: Dan    -> SAIKYO CHAMPION */
+    };
+    if (cid < 13u) ex_ach_unlock(char_clear_map[cid]);
+}
+
 void port_tick(uint8_t hidden_on, uint8_t inf_super_on, uint8_t ach_enabled) {
     /* Dynamically install Mode Select init + loop hooks (pure data-table writes, zero I-cache hazard) */
     if (*(volatile uint32_t *)MS_TBL_0 == MS_INIT_FN &&
@@ -523,69 +610,177 @@ void port_tick(uint8_t hidden_on, uint8_t inf_super_on, uint8_t ach_enabled) {
     *(volatile uint8_t *)UNLOCK_AKUMA_ADDR = uval;
     *(volatile uint8_t *)UNLOCK_DAN_ADDR   = uval;
 
-    uint8_t demo          = *(volatile uint8_t *)DEMO_FLAG_ADDR;
-    uint8_t game_active   = *(volatile uint8_t *)GAME_ACTIVE_ADDR;
-    uint8_t battle_active = *(volatile uint8_t *)BATTLE_ACTIVE_ADDR;
-    uint8_t training      = *(volatile uint8_t *)TRAINING_FLAG_ADDR;
+    uint8_t  demo          = *(volatile uint8_t *)DEMO_FLAG_ADDR;
+    uint8_t  game_active   = *(volatile uint8_t *)GAME_ACTIVE_ADDR;
+    uint8_t  battle_active = *(volatile uint8_t *)BATTLE_ACTIVE_ADDR;
+    uint8_t  vs_flag       = *(volatile uint8_t *)VERSUS_FLAG_ADDR;
+    uint8_t  training      = *(volatile uint8_t *)TRAINING_FLAG_ADDR;
+    uint8_t  p1_chr        = *(volatile uint8_t *)P1_CHR_ADDR;
+    uint8_t  p2_chr        = *(volatile uint8_t *)P2_CHR_ADDR;
+    uint8_t  p1_rounds     = *(volatile uint8_t *)P1_ROUNDS_ADDR;
+    uint8_t  p2_rounds     = *(volatile uint8_t *)P2_ROUNDS_ADDR;
+    uint32_t p1_score      = *(volatile uint32_t *)P1_SCORE_ADDR;
+    uint16_t arc_stage     = *(volatile uint16_t *)ARC_STAGE_ADDR;
 
-    volatile uint16_t *p1_hp  = (volatile uint16_t *)P1_HP_ADDR;
-    volatile uint16_t *p2_hp  = (volatile uint16_t *)P2_HP_ADDR;
+    volatile int16_t  *p1_hp  = (volatile int16_t *)P1_HP_ADDR;
+    volatile int16_t  *p2_hp  = (volatile int16_t *)P2_HP_ADDR;
     volatile uint16_t *p1_sup = (volatile uint16_t *)P1_SUP_ADDR;
     volatile uint16_t *p2_sup = (volatile uint16_t *)P2_SUP_ADDR;
-    uint16_t hp1 = *p1_hp;
-    uint16_t hp2 = *p2_hp;
+    int16_t hp1 = *p1_hp;
+    int16_t hp2 = *p2_hp;
 
     /* STRICT real-gameplay gate: NEVER fires during attract/demo, title, or menu! */
     int real_game   = (demo == 0u && game_active == 1u);
-    int real_battle = (real_game && battle_active == 1u &&
-                       hp1 <= 144u && hp2 <= 144u && (hp1 > 0u || hp2 > 0u));
-
-    /* Native 8x8 Character Select hint when hidden characters are unlocked */
-    int charsel_vis = (real_game && battle_active == 0u && training == 0u &&
-                       *(volatile uint32_t *)SEL_SIG_ADDR == SEL_SIG_VAL &&
-                       *(volatile uint32_t *)SEL_HCNT_ADDR > 0u &&
-                       *(volatile uint16_t *)(SFA_TILEMAP_ADDR + (12u * 48u + 15u) * 2u) != 0u);
-    if (hidden_on && charsel_vis) {
-        if (!s_hint_drawn) {
-            sfa_draw_str(SFA_TXT_8X8_FN, 27, 15, "DOWN ON ?: BISON/AKUMA/DAN", PAL_GOLD);
-            s_hint_drawn = 1u;
-        }
-    } else {
-        s_hint_drawn = 0u;
-    }
+    int in_arcade   = (real_game && vs_flag == 0u && training == 0u);
+    int in_battle   = (battle_active == 1u || battle_active == 3u);
+    int real_battle = (real_game && in_battle &&
+                       hp1 <= 144 && hp2 <= 144 && hp1 >= -64 && hp2 >= -64 &&
+                       (hp1 > 0 || hp2 > 0));
 
     if (inf_super_on && real_battle) {
         *p1_sup = 144u;
         *p2_sup = 144u;
     }
 
-    /* Achievements: strictly gated on real non-training battle (ZERO attract/demo unlocks!) */
+    /* Track Arcade run integrity (No-Continue & no Infinite Super cheese!) */
+    if (!in_arcade) {
+        s_arc_run_ok = 0u;
+        s_arc_clear_pend = 0u;
+        s_arc_clear_wait = 0u;
+        s_arc_cleared = 0u;
+        s_prev_stage = 0u;
+    } else {
+        if (inf_super_on) s_arc_run_ok = 0u;
+
+        /* Fresh Arcade run start: Stage 0, 0 rounds won, 0 score, Infinite Super OFF */
+        if (arc_stage == 0u && real_battle && p1_rounds == 0u && p2_rounds == 0u &&
+            p1_score == 0u && !inf_super_on) {
+            s_arc_run_ok = 1u;
+            s_arc_cleared = 0u;
+            s_arc_clear_pend = 0u;
+        }
+
+        /* Lost match in Arcade (battle ended with P2 winning more rounds) -> Continue used! */
+        if (s_prev_bact == 1u && battle_active == 0u && p2_rounds > p1_rounds) {
+            s_arc_run_ok = 0u;
+        }
+
+        /* Arcade Clear: Stage 7 -> 8 transition -> trigger once ENDING.BIN fades in */
+        if (ach_enabled && !s_arc_cleared) {
+            if (s_prev_stage == 7u && arc_stage == 8u) {
+                s_arc_clear_pend = 1u;
+                s_arc_clear_wait = 70u;
+            }
+            if (s_arc_clear_pend && *(volatile uint32_t *)OVL_SIG_ADDR == OVL_ENDING_SIG) {
+                if (s_arc_clear_wait > 0u) {
+                    s_arc_clear_wait--;
+                } else {
+                    s_arc_clear_pend = 0u;
+                    s_arc_cleared = 1u;
+                    unlock_arcade_clear(p1_chr);
+                }
+            }
+        }
+
+        /* Boss / Secret Challenger defeat when Arcade match won against Bison (10) or Akuma (2) */
+        if (ach_enabled && s_prev_stage < arc_stage && arc_stage <= 8u) {
+            if (s_last_p2_chr == 10u) ex_ach_unlock(13u); /* PSYCHO FALL (M. Bison) */
+            if (s_last_p2_chr == 2u)  ex_ach_unlock(14u); /* SATSUI NO HADO (Akuma) */
+        }
+
+        /* Arcade Score & Stage milestones */
+        if (ach_enabled && (in_battle || arc_stage > 0u)) {
+            if (p1_score >= 500000u  && p1_score < 50000000u) ex_ach_unlock(10u);
+            if (p1_score >= 1000000u && p1_score < 50000000u) ex_ach_unlock(11u);
+            if (in_battle && arc_stage >= 4u && arc_stage <= 7u) ex_ach_unlock(12u);
+        }
+
+        s_prev_stage = arc_stage;
+    }
+
+    s_prev_bact = battle_active;
+
+    /* Combat & Round Achievements: strictly gated on real non-training battle! */
     if (!ach_enabled || !real_battle || training != 0u) {
         s_in_round = 0u;
         s_prev_p2_hp = hp2;
+        s_prev_p1_rounds = p1_rounds;
+        s_prev_p2_rounds = p2_rounds;
         return;
     }
 
-    if (hp1 == 144u && hp2 == 144u) s_in_round = 1u;
+    s_last_p2_chr = p2_chr;
+
+    /* Reset per-match Perfect counter at start of a fresh match */
+    if (p1_rounds == 0u && p2_rounds == 0u && (s_prev_p1_rounds != 0u || s_prev_p2_rounds != 0u)) {
+        s_match_perfects = 0u;
+    }
+
+    /* Arm round tracker only when both fighters are at full 144 HP (zero round-start false triggers!) */
+    if (hp1 == 144 && hp2 == 144) {
+        if (!s_in_round && p1_rounds == 0u && p2_rounds == 0u) {
+            s_match_perfects = 0u;
+        }
+        s_in_round = 1u;
+    }
 
     if (s_in_round) {
-        if (hp2 < s_prev_p2_hp && s_prev_p2_hp <= 144u) ex_ach_unlock(0);
-        if (*p1_sup >= 144u) ex_ach_unlock(1);
-        if (hp2 <= 94u) ex_ach_unlock(2);
-        if (hp2 == 0u && s_prev_p2_hp > 0u && hp1 > 0u) {
+        /* 0: FIRST ATTACK (P1 damages P2 first while both started at 144 HP) */
+        if (hp2 < s_prev_p2_hp && s_prev_p2_hp == 144 && hp1 == 144) {
+            ex_ach_unlock(0u);
+        }
+
+        /* 1: ALPHA COUNTER (P1 native row 8 HUD callout "ALPHA COUNTER") */
+        if (*(volatile uint16_t *)TM_P1_R8_C1 == 0x9891u &&
+            *(volatile uint16_t *)TM_P1_R8_C2 == 0x989Cu &&
+            *(volatile uint16_t *)TM_P1_R8_C7 == 0x9893u) {
+            ex_ach_unlock(1u);
+        }
+
+        /* 2 & 3: 5-HIT CHAIN COMBO & 10-HIT ALPHA COMBO */
+        uint8_t combo = *(volatile uint8_t *)P1_COMBO_ADDR;
+        if (combo >= 5u  && combo <= 99u) ex_ach_unlock(2u);
+        if (combo >= 10u && combo <= 99u) ex_ach_unlock(3u);
+
+        /* P1 KOs P2! */
+        if (hp2 <= 0 && s_prev_p2_hp > 0 && hp1 > 0) {
             s_in_round = 0u;
-            ex_ach_unlock(3);
-            if (hp1 == 144u) ex_ach_unlock(4);
-            if (hp1 < 25u)   ex_ach_unlock(5);
-            uint8_t cid = *(volatile uint8_t *)P1_CHR_ADDR;
-            static const uint8_t cmap[][2] = {
-                {0,6},{1,7},{4,8},{3,9},{7,10},{8,11},
-                {5,12},{9,13},{11,14},{2,15},{10,16},{12,17}
-            };
-            for (unsigned i = 0; i < sizeof(cmap)/2; i++) {
-                if (cmap[i][0] == cid) { ex_ach_unlock(cmap[i][1]); break; }
+
+            /* 4 & 5: SUPER COMBO FINISH & LV3 SUPER FINISH */
+            if (*(volatile uint8_t *)P1_SUPER_KO_ADDR != 0u) {
+                ex_ach_unlock(4u);
+                if (*(volatile uint8_t *)P1_SUPER_LV_ADDR == 2u) {
+                    ex_ach_unlock(5u);
+                }
             }
+
+            /* 6: PERFECT VICTORY (144 HP) */
+            if (hp1 == 144) {
+                ex_ach_unlock(6u);
+                if (in_arcade) s_match_perfects++;
+            }
+
+            /* 7: CLUTCH COMEBACK (< 20 HP) */
+            if (hp1 < 20) {
+                ex_ach_unlock(7u);
+            }
+        } else if (hp1 <= 0) {
+            s_in_round = 0u;
         }
     }
-    s_prev_p2_hp = hp2;
+
+    /* 8 & 9: STRAIGHT VICTORY (2-0) & DOUBLE PERFECT (2 Perfects in Arcade match) */
+    if (in_arcade && p1_rounds >= 2u && s_prev_p1_rounds < 2u) {
+        if (p2_rounds == 0u) {
+            ex_ach_unlock(8u);
+            if (s_match_perfects >= 2u) ex_ach_unlock(9u);
+        }
+        /* Immediate boss defeat credit if P2 is M. Bison (10) or Akuma (2) */
+        if (p2_chr == 10u) ex_ach_unlock(13u);
+        if (p2_chr == 2u)  ex_ach_unlock(14u);
+    }
+
+    s_prev_p2_hp     = hp2;
+    s_prev_p1_rounds = p1_rounds;
+    s_prev_p2_rounds = p2_rounds;
 }
