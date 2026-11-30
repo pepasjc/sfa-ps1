@@ -91,16 +91,16 @@ static void sfa_modesel_hook(void) {
     volatile uint8_t *cur = (volatile uint8_t *)MS_CURSOR_ADDR;
 
     if (s_ex_cursor == 0u) {
-        if ((edge & 0x4000u) && *cur == 5u) {
-            /* DOWN from BACKUP -> EX OPTIONS */
-            s_ex_cursor = 1u;
+        if ((edge & 0x4000u) && *cur == 2u) {
+            /* DOWN from TRAINING MODE -> ACHIEVEMENTS */
+            s_ex_cursor = 2u;
             sfa_modesel_redraw(0xFF);
             sfa_sfx(0x32);
             return;
         }
-        if ((edge & 0x1000u) && *cur == 0u) {
-            /* UP from ARCADE MODE -> ACHIEVEMENTS */
-            s_ex_cursor = 2u;
+        if ((edge & 0x1000u) && *cur == 4u) {
+            /* UP from OPTION -> EX OPTIONS */
+            s_ex_cursor = 1u;
             sfa_modesel_redraw(0xFF);
             sfa_sfx(0x32);
             return;
@@ -109,31 +109,35 @@ static void sfa_modesel_hook(void) {
         return;
     }
 
-    /* Cursor is on EX OPTIONS (1) or ACHIEVEMENTS (2) */
+    /* Cursor is on ACHIEVEMENTS (2) or EX OPTIONS (1) */
     if (edge & 0x0840u) {
-        /* START or CROSS -> open EX OPTIONS / ACHIEVEMENTS directly */
+        /* START or CROSS -> open ACHIEVEMENTS (2) or EX OPTIONS (1) directly */
         sfa_sfx(0x82);
         ex_ach_open(s_ex_cursor);
         return;
     }
     if (edge & 0x4000u) {
-        if (s_ex_cursor == 1u) {
-            s_ex_cursor = 2u;
-            sfa_sfx(0x32);
-        } else {
-            s_ex_cursor = 0u;
-            *cur = 0u;
-            sfa_modesel_redraw(0);
-            sfa_sfx(0x32);
-        }
-    } else if (edge & 0x1000u) {
         if (s_ex_cursor == 2u) {
+            /* DOWN from ACHIEVEMENTS -> EX OPTIONS */
             s_ex_cursor = 1u;
             sfa_sfx(0x32);
         } else {
+            /* DOWN from EX OPTIONS -> OPTION */
             s_ex_cursor = 0u;
-            *cur = 5u;
-            sfa_modesel_redraw(5);
+            *cur = 4u;
+            sfa_modesel_redraw(4);
+            sfa_sfx(0x32);
+        }
+    } else if (edge & 0x1000u) {
+        if (s_ex_cursor == 1u) {
+            /* UP from EX OPTIONS -> ACHIEVEMENTS */
+            s_ex_cursor = 2u;
+            sfa_sfx(0x32);
+        } else {
+            /* UP from ACHIEVEMENTS -> TRAINING MODE */
+            s_ex_cursor = 0u;
+            *cur = 2u;
+            sfa_modesel_redraw(2);
             sfa_sfx(0x32);
         }
     }
@@ -162,26 +166,26 @@ uint8_t port_need_osd(void) {
 void port_draw_osd(int dw, int dh) {
     (void)dh;
     if (s_modesel_alive > 0u) {
-        /* Draw EX OPTIONS & ACHIEVEMENTS integrated directly under BACKUP on MODE SELECT */
-        int cx = dw / 2;
-        int x1 = cx - 30;  /* "EX OPTIONS" = 10 chars * 6px = 60px */
-        int x2 = cx - 36;  /* "ACHIEVEMENTS" = 12 chars * 6px = 72px */
-        int y1 = 206;
-        int y2 = 220;
+        /* Draw ACHIEVEMENTS & EX OPTIONS in the gap between TRAINING MODE and OPTION */
+        int cx = dw / 2 - 16;  /* align horizontally with SFA1 native Mode Select rows */
+        int x_ach = cx - 36;   /* "ACHIEVEMENTS" = 12 chars * 6px = 72px */
+        int x_ex  = cx - 30;   /* "EX OPTIONS"   = 10 chars * 6px = 60px */
+        int y_ach = 135;       /* gap is y=129..161: 6px top, 8px row, 5px mid, 8px row, 6px bot */
+        int y_ex  = 148;
 
-        uint32_t c1 = (s_ex_cursor == 1u) ? 0x30C8FFu : 0xB8B8C8u;
-        uint32_t c2 = (s_ex_cursor == 2u) ? 0x30C8FFu : 0xB8B8C8u;
+        uint32_t c_ach = (s_ex_cursor == 2u) ? 0x30C8FFu : 0xB8B8C8u;
+        uint32_t c_ex  = (s_ex_cursor == 1u) ? 0x30C8FFu : 0xB8B8C8u;
 
-        if (s_ex_cursor == 1u) {
-            osd_text(x1 - 12, y1, ">", 0x40F0FFu);
-            osd_text(x1 + 66, y1, "<", 0x40F0FFu);
-        }
         if (s_ex_cursor == 2u) {
-            osd_text(x2 - 12, y2, ">", 0x40F0FFu);
-            osd_text(x2 + 78, y2, "<", 0x40F0FFu);
+            osd_text(x_ach - 12, y_ach, ">", 0x40F0FFu);
+            osd_text(x_ach + 78, y_ach, "<", 0x40F0FFu);
         }
-        osd_text(x1, y1, "EX OPTIONS", c1);
-        osd_text(x2, y2, "ACHIEVEMENTS", c2);
+        if (s_ex_cursor == 1u) {
+            osd_text(x_ex - 12, y_ex, ">", 0x40F0FFu);
+            osd_text(x_ex + 66, y_ex, "<", 0x40F0FFu);
+        }
+        osd_text(x_ach, y_ach, "ACHIEVEMENTS", c_ach);
+        osd_text(x_ex,  y_ex,  "EX OPTIONS",   c_ex);
     } else if (s_in_charsel && s_hidden_pick != 0u) {
         static const char *const hnames[4] = {
             "", "HIDDEN: AKUMA (SEL)", "HIDDEN: M.BISON (SEL)", "HIDDEN: DAN (SEL)"
