@@ -18,6 +18,66 @@
 #define SFA_TXT_16X16_FN   0x8014FE4Cu  /* void(int pos, const uint16_t *str, int pal) */
 #define SFA_TILEMAP_ADDR   0x80187A08u  /* 48 cols x 28 rows of uint16_t */
 
+/* ---------------- 8 MB RAM Probe & 6 MB CD File Cache (0x80200000..0x807FFFFF) ---------------- */
+#define STATIC_EXE_CODE_VA ORIG_DRAWSYNC /* Permanent unmodified SLUS_001.97 code (32 words) */
+
+#define SFA_FTBL_ADDR      0x80156E8Cu  /* 430 entries x 12 B: { lba, size, first4 } */
+#define SFA_FTBL_CNT       430u
+#define SFA_CD_NOP_FN      0x80147CD0u  /* uint8_t(void): CdControlB(CdlNop) -> status */
+#define SFA_CD_CMD_FN      0x80148B98u  /* int(int cmd, void *p, void *r): retry wrapper */
+#define SFA_CD_MIX_FN      0x80148848u  /* void(int vol): set CD-DA mix volume */
+#define SFA_CD_RCB_FN      0x80136A04u  /* uint32_t(uint32_t cb): CdReadyCallback */
+
+#define SFA_CD_FILE_ID     0x801666ECu
+#define SFA_CD_LBA         0x801666F0u
+#define SFA_CD_DST         0x801666F4u
+#define SFA_CD_REM         0x801666FCu
+#define SFA_CD_CUR_PTR     0x80166700u
+#define SFA_CD_EXP_FIRST4  0x80166704u
+#define SFA_CD_STATUS      0x80166708u  /* 0 = idle/start, 1 = reading, 2 = done */
+#define SFA_CD_MODE        0x8016670Cu  /* 1 = data, 3 = CD-DA */
+#define SFA_CD_SHELL_ERR   0x80166724u
+#define SFA_CD_CDDA_STATE  0x80166730u
+#define SFA_CD_LAST_WORD   0x801666BCu
+#define SFA_CD_BGM_PLAYING 0x80187754u
+#define SFA_CD_FILE_SIZE   0x8018ADA4u
+
+#define RAM8_HDR_VA        0x80200000u
+#define RAM8_ARENA_VA      0x80201000u
+#define RAM8_ARENA_END     0x807E0000u /* 128 KB safety margin below 8 MB BIOS stack */
+#define RAM8_ARENA_SIZE    (RAM8_ARENA_END - RAM8_ARENA_VA) /* 6,287,360 B (~6 MB) */
+#define RAM8_MAGIC         0x53464138u  /* 'SFA8' */
+#define RAM8_MAX_SLOTS     96u
+#define RAM8_MAX_FILE      0x200000u    /* never cache files > 2 MB (e.g. STR video) */
+
+typedef struct {
+    uint32_t lba;
+    uint32_t size;
+    uint32_t first4;
+} sfa_ftbl_t;
+
+typedef struct {
+    uint32_t lba;       /* ISO LBA key (0 = empty) */
+    uint32_t size;      /* exact byte size from file table */
+    uint32_t first4;    /* expected first 4 bytes */
+    uint32_t cksum;     /* 32-bit word checksum */
+    uint32_t offset;    /* byte offset into RAM8_ARENA_VA (4B aligned) */
+    uint32_t alloc_len; /* 4B-aligned byte length */
+    uint32_t seq;       /* monotonic insert sequence for oldest-slot eviction */
+} ram8_slot_t; /* 28 B * 96 = 2688 B */
+
+typedef struct {
+    uint32_t magic;      /* RAM8_MAGIC */
+    uint32_t head;       /* ring write cursor [0..RAM8_ARENA_SIZE) */
+    uint32_t seq;        /* monotonic insert counter */
+    uint32_t hits;       /* cache hit count */
+    uint32_t misses;     /* cache miss count (stored) */
+    uint32_t evictions;  /* evicted slot count */
+    uint32_t cksum_fail; /* checksum verification failures */
+    uint32_t bytes_hit;  /* total bytes served from 8 MB RAM */
+    ram8_slot_t slots[RAM8_MAX_SLOTS];
+} ram8_hdr_t; /* 32 + 2688 = 2720 B <= 4096 B */
+
 /* Native SFA1 Mode Select / Option / Battle 8x8 palette attributes */
 #define PAL_GOLD           0x0000u      /* bright gold (selected item / popup header) */
 #define PAL_SILVER         0x0800u      /* crisp silver-white (unselected / popup title) */
@@ -151,6 +211,255 @@ static uint8_t  s_pop_row;
 static uint8_t  s_pop_c1, s_pop_l1;
 static uint8_t  s_pop_c2, s_pop_l2;
 
+/* 8 MB RAM probe + pending CD cache capture state (all below 2 MB, zeroed at boot) */
+static uint8_t  s_ram8_state;      /* 0 = unprobed, 1 = 2 MB, 2 = 8 MB */
+static uint8_t  s_ram8_inited;     /* 0 = upper RAM not yet invalidated this boot */
+static uint8_t  s_pend_valid;      /* 1 = CD miss in flight, capture on cd_is_done */
+static volatile uint32_t s_ram8_probe_word;
+static uint32_t s_pend_lba;
+static uint32_t s_pend_sz;
+static uint32_t s_pend_first4;
+static uint32_t s_pend_dst;
+static uint32_t s_hooks_keep;
+
+/* ---------------- Non-Invasive 8 MB RAM Probe & 6 MB CD Cache ---------------- */
+
+static uint8_t psx_has_8mb(void) {
+    if (s_ram8_state != 0u) return (s_ram8_state == 2u) ? 1u : 0u;
+
+    *(volatile uint32_t *)0x1F801060u = 0x0B88u; /* BIOS RAM_SIZE 8 MB window */
+
+    /* 1. Read-only 32-word mirror check against static EXE code (writes NOTHING above 2 MB on real 2 MB consoles!) */
+    const volatile uint32_t *c_lo = (const volatile uint32_t *)STATIC_EXE_CODE_VA;
+    const volatile uint32_t *c_hi = (const volatile uint32_t *)(STATIC_EXE_CODE_VA + 0x200000u);
+    int i;
+    for (i = 0; i < 32 && c_lo[i] == c_hi[i]; i++) ;
+    if (i == 32) {
+        s_ram8_state = 1u;
+        return 0u;
+    }
+
+    /* 2. Write/read-back at +2M, +4M, +6M of a safe word below 2 MB with BIOS ROM read to drain R3000A write buffer */
+    volatile uint32_t *lo = &s_ram8_probe_word;
+    uint32_t l = *lo, pat = ~l;
+    int ok = 1;
+    for (int k = 1; k < 4 && ok; k++) {
+        volatile uint32_t *hi = (volatile uint32_t *)((uint32_t)lo + (uint32_t)k * 0x200000u);
+        uint32_t keep = *hi;
+        *hi = pat;
+        (void)*(volatile uint32_t *)0xBFC00000u; /* drain write buffer on real PS1 */
+        if (*hi != pat || *lo != l) ok = 0;
+        *lo = l;
+        *hi = keep;
+    }
+    s_ram8_state = ok ? 2u : 1u;
+    return ok ? 1u : 0u;
+}
+
+static ram8_hdr_t *ram8_get_hdr(void) {
+    ram8_hdr_t *hdr = (ram8_hdr_t *)RAM8_HDR_VA;
+    if (!s_ram8_inited) {
+        /* Unconditionally clear 4 KB upper-RAM header on first boot so stale MiSTer/emu RAM is invalidated */
+        volatile uint32_t *p = (volatile uint32_t *)RAM8_HDR_VA;
+        for (uint32_t i = 0; i < 1024u; i++) p[i] = 0u;
+        hdr->magic = RAM8_MAGIC;
+        s_ram8_inited = 1u;
+    }
+    return hdr;
+}
+
+static uint32_t wcopy_cksum(uint32_t *dst, const uint32_t *src, uint32_t nwords) {
+    uint32_t sum = 0x9E3779B9u;
+    uint32_t mix = 0x85EBCA6Bu;
+    while (nwords >= 4u) {
+        uint32_t w0 = src[0];
+        uint32_t w1 = src[1];
+        uint32_t w2 = src[2];
+        uint32_t w3 = src[3];
+        dst[0] = w0; sum += w0; mix ^= sum;
+        dst[1] = w1; sum += w1; mix ^= sum;
+        dst[2] = w2; sum += w2; mix ^= sum;
+        dst[3] = w3; sum += w3; mix ^= sum;
+        src += 4;
+        dst += 4;
+        nwords -= 4u;
+    }
+    while (nwords > 0u) {
+        uint32_t w0 = *src++;
+        *dst++ = w0;
+        sum += w0;
+        mix ^= sum;
+        nwords--;
+    }
+    return sum ^ ((mix << 1) | (mix >> 31));
+}
+
+static void psx_flush_cache(void) {
+    /* BIOS A(44h) FlushCache(): ensures cached overlays (BIN/*.BIN) are I-cache coherent */
+    __asm__ volatile (
+        ".set push\n\t"
+        ".set noreorder\n\t"
+        "lui  $t0, 0x8000\n\t"
+        "ori  $t0, $t0, 0x00A0\n\t"
+        "jalr $t0\n\t"
+        "ori  $t1, $zero, 0x44\n\t"
+        ".set pop\n\t"
+        : : : "$1","$2","$3","$4","$5","$6","$7","$8","$9","$10","$11","$12","$13","$14","$15","$24","$25","$31","memory"
+    );
+}
+
+/* Trampoline to original 0x80147F58 (executes displaced prologue instructions and jumps to 0x80147F60) */
+extern void sfa_cd_read_orig(int file_id, void *dst);
+__asm__(
+    ".section .text.sfa_cd_read_orig,\"ax\",@progbits\n"
+    ".globl sfa_cd_read_orig\n"
+    ".set push\n"
+    ".set noreorder\n"
+    "sfa_cd_read_orig:\n"
+    "  addiu $sp, $sp, -32\n"
+    "  j     0x80147F60\n"
+    "  sw    $s0, 16($sp)\n"
+    ".set pop\n"
+);
+
+static void ram8_store(uint32_t lba, uint32_t sz, uint32_t first4, uint32_t src_va) {
+    uint32_t alloc_len = (sz + 3u) & ~3u;
+    if (alloc_len == 0u || alloc_len > RAM8_MAX_FILE || alloc_len > RAM8_ARENA_SIZE) return;
+    if ((src_va & 3u) != 0u || src_va < 0x80010000u || src_va >= 0x80200000u) return;
+    if (src_va + alloc_len > 0x80200000u) return;
+    if (*(const volatile uint32_t *)src_va != first4) return;
+
+    ram8_hdr_t *hdr = ram8_get_hdr();
+    uint32_t pos = hdr->head;
+    if (pos + alloc_len > RAM8_ARENA_SIZE) pos = 0u;
+    uint32_t a0 = pos;
+    uint32_t a1 = pos + alloc_len;
+
+    /* Evict any duplicate LBA or ring-overlapping slots before writing */
+    int free_idx = -1;
+    uint32_t oldest_seq = 0xFFFFFFFFu;
+    int oldest_idx = 0;
+    for (uint32_t i = 0; i < RAM8_MAX_SLOTS; i++) {
+        ram8_slot_t *s = &hdr->slots[i];
+        if (s->lba == 0u) {
+            if (free_idx < 0) free_idx = (int)i;
+            continue;
+        }
+        uint32_t b0 = s->offset;
+        uint32_t b1 = b0 + s->alloc_len;
+        if (s->lba == lba || (a0 < b1 && b0 < a1)) {
+            s->lba = 0u;
+            hdr->evictions++;
+            if (free_idx < 0) free_idx = (int)i;
+        } else if (s->seq < oldest_seq) {
+            oldest_seq = s->seq;
+            oldest_idx = (int)i;
+        }
+    }
+    if (free_idx < 0) {
+        hdr->slots[oldest_idx].lba = 0u;
+        hdr->evictions++;
+        free_idx = oldest_idx;
+    }
+
+    uint32_t *dst8 = (uint32_t *)(RAM8_ARENA_VA + pos);
+    uint32_t ck = wcopy_cksum(dst8, (const uint32_t *)src_va, alloc_len >> 2);
+
+    ram8_slot_t *slot = &hdr->slots[free_idx];
+    slot->lba       = lba;
+    slot->size      = sz;
+    slot->first4    = first4;
+    slot->cksum     = ck;
+    slot->offset    = pos;
+    slot->alloc_len = alloc_len;
+    slot->seq       = ++hdr->seq;
+
+    hdr->head = a1;
+    hdr->misses++;
+}
+
+void sfa_cd_read_hook(int file_id, void *dst) {
+    s_pend_valid = 0u;
+
+    /* 2 MB consoles: zero overhead pass-through to original loader */
+    if (!psx_has_8mb()) {
+        sfa_cd_read_orig(file_id, dst);
+        return;
+    }
+
+    uint32_t d = (uint32_t)dst;
+    if ((uint32_t)file_id < SFA_FTBL_CNT && (d & 3u) == 0u && d >= 0x80010000u && d < 0x80200000u) {
+        const sfa_ftbl_t *fe = &((const sfa_ftbl_t *)SFA_FTBL_ADDR)[(uint32_t)file_id];
+        uint32_t lba    = fe->lba;
+        uint32_t sz     = fe->size;
+        uint32_t first4 = fe->first4;
+        uint32_t alloc_len = (sz + 3u) & ~3u;
+
+        if (lba != 0u && sz > 0u && alloc_len <= RAM8_MAX_FILE && d + alloc_len <= 0x80200000u) {
+            ram8_hdr_t *hdr = ram8_get_hdr();
+            for (uint32_t i = 0; i < RAM8_MAX_SLOTS; i++) {
+                ram8_slot_t *s = &hdr->slots[i];
+                if (s->lba == lba && s->size == sz && s->first4 == first4 &&
+                    s->alloc_len == alloc_len && (s->offset & 3u) == 0u &&
+                    s->offset + s->alloc_len <= RAM8_ARENA_SIZE) {
+                    const uint32_t *src8 = (const uint32_t *)(RAM8_ARENA_VA + s->offset);
+                    uint32_t ck = wcopy_cksum((uint32_t *)d, src8, alloc_len >> 2);
+                    if (ck == s->cksum && *(const volatile uint32_t *)d == first4) {
+                        /* Verified cache hit! Stop CD-DA cleanly if audio was playing */
+                        if (*(volatile uint32_t *)SFA_CD_MODE == 3u) {
+                            while (((uint8_t (*)(void))SFA_CD_NOP_FN)() & 0x40u) ;
+                            ((void (*)(int))SFA_CD_MIX_FN)(0);
+                            while (!((int (*)(int, void *, void *))SFA_CD_CMD_FN)(9, (void *)0, (void *)0)) ;
+                            ((void (*)(uint32_t))SFA_CD_RCB_FN)(0u);
+                        }
+                        /* Preserve all loader completion globals faithfully */
+                        *(volatile uint32_t *)SFA_CD_CDDA_STATE  = 0u;
+                        *(volatile uint32_t *)SFA_CD_MODE        = 1u;
+                        *(volatile uint8_t  *)SFA_CD_SHELL_ERR   = 0u;
+                        *(volatile uint32_t *)SFA_CD_BGM_PLAYING = 0u;
+                        *(volatile uint32_t *)SFA_CD_FILE_ID     = (uint32_t)file_id;
+                        *(volatile uint32_t *)SFA_CD_LBA         = lba;
+                        *(volatile uint32_t *)SFA_CD_DST         = d;
+                        *(volatile uint32_t *)SFA_CD_FILE_SIZE   = sz;
+                        *(volatile uint32_t *)SFA_CD_EXP_FIRST4  = first4;
+                        *(volatile uint32_t *)SFA_CD_REM         = 0u;
+                        *(volatile uint32_t *)SFA_CD_CUR_PTR     = d + alloc_len;
+                        *(volatile uint32_t *)SFA_CD_LAST_WORD   = first4;
+
+                        psx_flush_cache();
+                        *(volatile uint32_t *)SFA_CD_STATUS      = 2u; /* DONE! */
+
+                        hdr->hits++;
+                        hdr->bytes_hit += sz;
+                        return;
+                    }
+                    /* Checksum mismatch: invalidate slot and fall through to CD read */
+                    s->lba = 0u;
+                    hdr->cksum_fail++;
+                    break;
+                }
+            }
+            /* Cache miss: arm capture into 8 MB cache when original CD read finishes */
+            s_pend_lba    = lba;
+            s_pend_sz     = sz;
+            s_pend_first4 = first4;
+            s_pend_dst    = d;
+            s_pend_valid  = 1u;
+        }
+    }
+
+    sfa_cd_read_orig(file_id, dst);
+}
+
+int sfa_cd_done_hook(void) {
+    if (*(volatile uint32_t *)SFA_CD_STATUS != 2u) return 0;
+    if (s_pend_valid) {
+        s_pend_valid = 0u;
+        ram8_store(s_pend_lba, s_pend_sz, s_pend_first4, s_pend_dst);
+    }
+    return 1;
+}
+
 /* ---------------- Native SFA1 tilemap helpers ---------------- */
 
 static void sfa_sfx(int id) {
@@ -219,6 +528,9 @@ static void sfa_draw_modesel(void) {
             pal = PAL_GOLD;
         }
         sfa_draw_str(SFA_TXT_16X16_FN, rows[i], cols[i], labels[i], pal);
+    }
+    if (psx_has_8mb()) {
+        sfa_draw_str(SFA_TXT_8X8_FN, 26, 38, "8MB RAM", PAL_GREEN);
     }
     s_ms_drawn = 1u;
 }
@@ -590,6 +902,12 @@ static void unlock_arcade_clear(uint8_t cid) {
 }
 
 void port_tick(uint8_t hidden_on, uint8_t inf_super_on, uint8_t ach_enabled) {
+    /* Ensure 8 MB RAM probe ran and keep CD cache hooks alive under ld --gc-sections */
+    if (!s_hooks_keep) {
+        (void)psx_has_8mb();
+        s_hooks_keep = (uint32_t)(void *)sfa_cd_read_hook ^ (uint32_t)(void *)sfa_cd_done_hook;
+    }
+
     /* Dynamically install Mode Select init + loop hooks (pure data-table writes, zero I-cache hazard) */
     if (*(volatile uint32_t *)MS_TBL_0 == MS_INIT_FN &&
         *(volatile uint32_t *)MS_TBL_1 == MS_INPUT_FN) {

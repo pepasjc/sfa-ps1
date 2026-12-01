@@ -139,18 +139,9 @@ __attribute__((weak)) uint8_t port_native_popup(uint8_t active, const char *head
 }
 
 static void handle_ui_input(uint16_t pad, uint16_t nw) {
-    /* Never open the fallback OSD box while the game's native menu is handling EX/ACH */
+    /* EX Options & Achievements are accessed exclusively from the Main Menu (no mid-battle overlay). */
     if (port_in_native_menu()) {
         g_ui_mode = 0u;
-        return;
-    }
-    /* L2 + R2 (or SELECT + L2) toggles EX OPTIONS */
-    int combo_now  = ((pad & (PAD_L2 | PAD_R2)) == (PAD_L2 | PAD_R2)) ||
-                     ((pad & (PAD_SELECT | PAD_L2)) == (PAD_SELECT | PAD_L2));
-    int combo_prev = ((g_pad_prev & (PAD_L2 | PAD_R2)) == (PAD_L2 | PAD_R2)) ||
-                     ((g_pad_prev & (PAD_SELECT | PAD_L2)) == (PAD_SELECT | PAD_L2));
-    if (combo_now && !combo_prev) {
-        g_ui_mode = g_ui_mode ? 0u : 1u;
         return;
     }
     if (g_ui_mode == 0u) return;
@@ -390,11 +381,7 @@ void ex_ach_putdispenv(psx_dispenv_t *env) {
             port_draw_osd(dw, dh);
             if (gp0_popup) draw_popup(dw);
             if (g_opt_fps) draw_fps(dw);
-            if (g_hint_timer > 0u) {
-                g_hint_timer--;
-                osd_box(8, dh - 20, 152, 13, COL_BORDER);
-                osd_text(12, dh - 17, "L2+R2: EX OPTIONS / ACH", COL_CYAN);
-            }
+            g_hint_timer = 0u;
         }
         osd_end();
     }

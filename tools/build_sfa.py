@@ -342,14 +342,14 @@ def main():
     w32(HOOK_VA, 0x08000000 | ((CODE_CAVE_VA & 0x0FFFFFFF) >> 2))
     w32(HOOK_VA + 4, 0x00000000)
 
-    # Inject EX Options + Built-in Achievements safely at 0x801d6800 (zero-ref RAM gap
-    # 0x801d6300..0x801dce00, completely outside live SFA1 BSS 0x801d5ea0..0x801d62b0!).
-    # Payload rides in SLUS_001.97's unused zero gap 0x80142800..0x80146700 and is copied
-    # to 0x801d6800 (and source zeroed back) by a 18-insn boot stub at 0x801d6300.
+    # Inject EX Options + Built-in Achievements + 8 MB RAM CD Cache safely at 0x801d6800
+    # (zero-ref RAM gap 0x801d6300..0x801dce00, completely outside live SFA1 BSS 0x801d5ea0..0x801d62b0!).
+    # Payload rides in SLUS_001.97's unused zero gap 0x80141800..0x80146700 (20,224 B) and is copied
+    # to 0x801d6800 (and source zeroed back) by the boot stub at 0x801d6300.
     sys.path.insert(0, os.path.join(ROOT, "common", "ex_ach"))
     import build_ex
     nm = PATHS["mips"] + "nm.exe"
-    ex_src = 0x80142800
+    ex_src = 0x80141800
     ex_dst = 0x801D6800
     stub_va = 0x801D6300
     ex_bin, ex_entry, ex_end = build_ex.build_ex_ach(
@@ -364,6 +364,15 @@ def main():
     assert all(b == 0 for b in exe[src_off : src_off + len(ex_bin)])
     exe[src_off : src_off + len(ex_bin)] = ex_bin
 
+    # Resolve 8 MB RAM CD cache hook entry points from sfa_ex.elf
+    ex_syms = {}
+    for line in subprocess.check_output([nm, os.path.join(ROOT, "work", "sfa_ex.elf")], text=True).splitlines():
+        parts = line.split()
+        if len(parts) == 3:
+            ex_syms[parts[2]] = int(parts[0], 16) & 0xFFFFFFFF
+    cd_read_hook_va = ex_syms["sfa_cd_read_hook"]
+    cd_done_hook_va = ex_syms["sfa_cd_done_hook"]
+
     orig_pc0 = struct.unpack_from("<I", exe, 0x10)[0]
     assert orig_pc0 == 0x801289E4, f"Unexpected pc0: 0x{orig_pc0:08x}"
     stub = build_ex.make_copy_stub(ex_src, ex_dst, len(ex_bin), ex_end, orig_pc0)
@@ -375,6 +384,16 @@ def main():
     # Hook PutDispEnv single caller 0x8014be0c -> jal ex_ach_putdispenv
     assert r32(0x8014BE0C) == (0x0C000000 | ((0x8013A660 & 0x0FFFFFFF) >> 2))
     w32(0x8014BE0C, 0x0C000000 | ((ex_entry & 0x0FFFFFFF) >> 2))
+
+    # Hook central CD file loader 0x80147f58 -> j sfa_cd_read_hook; nop
+    # and completion poll 0x80148538 -> j sfa_cd_done_hook; nop
+    assert r32(0x80147F58) == 0x27BDFFE0 and r32(0x80147F5C) == 0xAFB00010
+    w32(0x80147F58, 0x08000000 | ((cd_read_hook_va & 0x0FFFFFFF) >> 2))
+    w32(0x80147F5C, 0x00000000)
+    assert r32(0x80148538) == 0x3C028016 and r32(0x8014853C) == 0x8C426708
+    w32(0x80148538, 0x08000000 | ((cd_done_hook_va & 0x0FFFFFFF) >> 2))
+    w32(0x8014853C, 0x00000000)
+    print(f"[ram8] Hooked cd_read_file 0x80147f58 -> 0x{cd_read_hook_va:08x}, cd_is_done 0x80148538 -> 0x{cd_done_hook_va:08x}")
 
     # Update BIN/DEMO.BIN's 5 hardcoded attract-mode CHR pointer tables at 0xc320..0xc370
     # (PL00 Ryu, PL01 Ken, PL03 Charlie, PL04 Adon, PL07 Guy; base = 0x8006a0a8).
