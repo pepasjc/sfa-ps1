@@ -1,7 +1,8 @@
 /* Street Fighter Alpha: Warriors' Dreams (PS1, USA SLUS_001.97)
- * Fast DSM1 multi-tile sprite decoder + fast word-level H/V flip.
+ * Fast 8 MB Pre-Decoded Raw Tile Blitter ('8WAR') + DSM1 multi-tile sprite decoder
+ * + fast word-level H/V flip.
  *
- * Linked at 0x801d6000 (inside 10.5 KB zero cave 0x801d3ea0..0x801d6800).
+ * Linked at 0x801d4000 (inside 6 KB zero cave 0x801d4000..0x801d5800).
  * Hook at 0x80152d98:
  *   j    sfa_dsm_entry
  *   nop
@@ -12,26 +13,40 @@
  *   v0 = CHR_base (*(*(0x1f80002c)))
  *   *(s8*)(0x1f800031) = flip flags (bit 0 = H-flip, bit 1 = V-flip)
  *
- * If *(u32*)(v0) == 'DSM1' (0x314d5344), decodes [u16 n_tiles][u8 len][DSM1...]...
- * Otherwise executes displaced instructions and jumps to 0x80152da0 (stock LZSS decoder).
+ * Dispatch on *(u32*)(v0):
+ *   '8WAR' (0x52415738): 8 MB mode pre-decoded raw 128B tiles in upper RAM (ZERO runtime decompression!)
+ *                        Chunk header at a0: u16 n_tiles @ +0, u32 raw_ptr @ +4
+ *   'DSM1' (0x314d5344): 2 MB mode on-the-fly DSM1 decoder ([u16 n_tiles][u8 len][DSM1...]...)
+ *   other:               executes displaced instructions and jumps to 0x80152da0 (stock LZSS decoder).
  */
         .set    noreorder
         .set    noat
         .globl  sfa_dsm_entry
+        .globl  dsm_dec
+        .globl  sfa_dsm_calls
 
-#define RB          0x03f0      /* 8-byte row ring in untouched scratchpad */
-#define STOCK_CONT  0x80152da0
+#define RB              0x03f0      /* 8-byte row ring in untouched scratchpad */
+#define STOCK_CONT      0x80152da0
+#define RAM8_RAW_HITS   0x0020      /* offset of hdr->raw_hits from 0x80200000 */
 
         .text
 sfa_dsm_entry:
         lwl     $t0, 3($v0)
         lwr     $t0, 0($v0)
+        lui     $t1, 0x5241         /* '8WAR' = 0x52415738 */
+        ori     $t1, $t1, 0x5738
+        beq     $t0, $t1, fast_raw_8mb
         lui     $t1, 0x314d         /* 'DSM1' = 0x314d5344 */
         ori     $t1, $t1, 0x5344
         bne     $t0, $t1, fallback_stock
         move    $a3, $v0            /* $a3 = DSM1 model base */
 
+        /* Count DSM1 runtime decode calls (safe lower-RAM counter) */
+        lui     $t0, %hi(sfa_dsm_calls)
+        lw      $t1, %lo(sfa_dsm_calls)($t0)
         addiu   $sp, $sp, -28
+        addiu   $t1, $t1, 1
+        sw      $t1, %lo(sfa_dsm_calls)($t0)
         sw      $ra, 24($sp)
         sw      $s0, 20($sp)
         sw      $s1, 16($sp)
@@ -42,7 +57,7 @@ sfa_dsm_entry:
         move    $s1, $a1            /* $s1 = cur_dst */
         lhu     $s2, 0($a0)         /* $s2 = n_tiles */
         addiu   $s3, $a0, 2         /* $s3 = cur_src */
-        beqz    $s2, done_tiles
+        beqz    $s2, done_all
         nop
 
 tile_loop:
@@ -55,6 +70,55 @@ tile_loop:
         addiu   $s2, $s2, -1
         bnez    $s2, tile_loop
         addiu   $s1, $s1, 128
+        b       done_tiles
+        nop
+
+/* ================================================================ 8 MB Zero-Decompression Raw Tile Copy */
+fast_raw_8mb:
+        /* Only ever reached when *(u32*)CHR_base == '8WAR' (verified 8 MB mode) */
+        lui     $t0, 0x8020
+        lw      $t1, RAM8_RAW_HITS($t0)
+        addiu   $sp, $sp, -28
+        addiu   $t1, $t1, 1
+        sw      $t1, RAM8_RAW_HITS($t0)
+        sw      $ra, 24($sp)
+        sw      $s0, 20($sp)
+        sw      $s1, 16($sp)
+        sw      $s2, 12($sp)
+        sw      $s3, 8($sp)
+
+        move    $s0, $a1            /* $s0 = dst_base */
+        move    $s1, $a1            /* $s1 = cur_dst */
+        lhu     $s2, 0($a0)         /* $s2 = n_tiles */
+        lw      $t2, 4($a0)         /* $t2 = pre-decoded raw_ptr in upper 8 MB RAM (4B aligned) */
+        beqz    $s2, done_all
+        sll     $t3, $s2, 7         /* total bytes = n_tiles * 128 */
+        addu    $s1, $s0, $t3       /* $s1 = dst_end */
+
+        /* Fast 32-word (128B) per-tile copy: 8 words (32B) x 4 iterations per tile */
+        move    $t1, $s0
+        sll     $t4, $s2, 2         /* total 32-byte blocks = n_tiles * 4 */
+raw_copy_loop:
+        lw      $v0,  0($t2)
+        lw      $v1,  4($t2)
+        lw      $t5,  8($t2)
+        lw      $t6, 12($t2)
+        lw      $t7, 16($t2)
+        lw      $t8, 20($t2)
+        lw      $t9, 24($t2)
+        lw      $at, 28($t2)
+        sw      $v0,  0($t1)
+        sw      $v1,  4($t1)
+        sw      $t5,  8($t1)
+        sw      $t6, 12($t1)
+        sw      $t7, 16($t1)
+        sw      $t8, 20($t1)
+        sw      $t9, 24($t1)
+        sw      $at, 28($t1)
+        addiu   $t2, $t2, 32
+        addiu   $t4, $t4, -1
+        bnez    $t4, raw_copy_loop
+        addiu   $t1, $t1, 32
 
 done_tiles:
         /* Check flip flags at 0x1f800031 */
@@ -151,7 +215,9 @@ fallback_stock:
         j       STOCK_CONT
         move    $t0, $a0
 
-/* ================================================================ DSM1 single-tile decoder (128 B contiguous) */
+/* ================================================================ DSM1 single-tile decoder (128 B contiguous)
+ * C-callable MIPS O32 ABI: void dsm_dec(const u8 *stream, u8 *dst, u32 nbytes, const u8 *model)
+ */
 dsm_dec:
         lbu     $t3, 0($a0)
         lbu     $v0, 1($a0)
@@ -313,3 +379,7 @@ mlf:    sra     $v0, $v0, 16
         lh      $v0, 0($v0)
         b       mgot
         nop
+
+        .balign 16
+sfa_dsm_calls:
+        .word   0

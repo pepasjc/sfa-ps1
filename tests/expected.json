@@ -1,0 +1,10 @@
+{
+ "build.out_sha1": "2419af4bf71046ebaf0c09fc2125b61fe8c77d87",
+ "image.beetle_2mb_battle": "f9cda274",
+ "image.beetle_2mb_modesel": "693db58f",
+ "image.swan_2mb_m1": "31b507c2",
+ "image.swan_2mb_modesel": "661eb631",
+ "image.swan_8mb_m1": "0aab8705",
+ "image.swan_8mb_m2_mirror": "91301fc5",
+ "image.swan_8mb_modesel": "3db9e247"
+}

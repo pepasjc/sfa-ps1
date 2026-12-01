@@ -2,35 +2,44 @@
 
 Replaces SFA1's halfword-LZSS sprite compression across all 14 character sprite banks
 (CHAR/PL00..PL0D.CHR, 5.92 MB -> ~3.85 MB, -35%) with our fast in-place R3000 DSM1 decoder
-+ word-level H/V flip (asm/sfa_dsm.S), slashing CD-ROM battle load times while keeping
-100% of SFA1's full arcade animations and 60 FPS performance on a stock 2 MB PS1 console.
++ word-level H/V flip (asm/sfa_dsm.S), restores all 34 cut/diff CPS2 arcade body frames,
+adds native EX Options + 30 built-in achievements + 8 MB RAM acceleration.
 """
 from __future__ import annotations
-import os, sys, struct, shutil, subprocess, json
+
+import json
+import os
+import shutil
+import struct
+import subprocess
+import sys
+
 import numpy as np
 
-ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-sys.path.insert(0, os.path.join(ROOT, "tools"))
-sys.path.insert(0, os.path.join(ROOT, "common"))
-sys.path.insert(0, os.path.join(ROOT, "common", "dsp"))
+from pepa.core import config
+from pepa.disc.iso import Disc
+from pepa.disc.iso9660 import IsoImage, prepare_output
+from pepa.engines.capcom_dsp import dsm as DSM
+from pepa.engines.capcom_dsp import nsp_mid as XM
+from pepa.systems.ps1 import build_ex
 
-from iso import Disc
-import psx_disc
-import dsm as DSM
-import nsp_mid as XM
+TOOLS_DIR = os.path.dirname(os.path.abspath(__file__))
+if TOOLS_DIR not in sys.path:
+    sys.path.insert(0, TOOLS_DIR)
+
+import audio_sfa
 import cps2_sfa
+import paths
 
-PATHS = json.load(open(os.path.join(ROOT, "local_paths.json")))
-GCC = PATHS["mips"] + "gcc.exe"
-LD = PATHS["mips"] + "ld.exe"
-OBJCOPY = PATHS["mips"] + "objcopy.exe"
-SFA_ZIP = PATHS.get("sfa_zip", cps2_sfa.DEFAULT_SFA_ZIP)
+MIPS = config.mips_prefix()
+GCC = MIPS + "gcc"
+LD = MIPS + "ld"
+OBJCOPY = MIPS + "objcopy"
+NM = MIPS + "nm"
+SFA_ZIP = config.get("SFA_ZIP") or config.get("sfa_zip") or cps2_sfa.DEFAULT_SFA_ZIP
 MAX_PAIR_RAM = 1_003_696  # Exact stock SFA1 2-fighter sprite RAM budget (max stock pair = PL06 + PL09 = 993,452 B)
 
-DISC_BIN = os.path.join(ROOT, "disc", "sfa.bin")
-DISC_CUE = os.path.join(ROOT, "disc", "sfa.cue")
-CACHE_DIR = os.path.join(ROOT, "work", "dsm_cache")
-BUILD_DIR = os.path.join(ROOT, "build")
+CACHE_DIR = str(paths.WORK / "dsm_cache")
 
 T_ADDR = 0x80128000
 HOOK_VA = 0x80152D98
@@ -44,25 +53,35 @@ PROJ_TBL_VA = 0x8015A444
 
 def dec_sfa1(buf: bytes, off: int) -> bytes:
     out = bytearray()
-    p = off; op = 0
+    p = off
+    op = 0
     while p + 2 <= len(buf) and op < 32768:
-        flags, = struct.unpack_from("<H", buf, p); p += 2
+        flags, = struct.unpack_from("<H", buf, p)
+        p += 2
         for b in range(16):
             if flags & (0x8000 >> b):
-                v1, = struct.unpack_from("<H", buf, p); p += 2
-                ln = v1 >> 11; dist = v1 & 0x7FF
+                v1, = struct.unpack_from("<H", buf, p)
+                p += 2
+                ln = v1 >> 11
+                dist = v1 & 0x7FF
                 if ln == 0:
-                    ln, = struct.unpack_from("<H", buf, p); p += 2
+                    ln, = struct.unpack_from("<H", buf, p)
+                    p += 2
                 if ln == 0 and dist == 0:
                     return bytes(out)
                 if dist == 0:
-                    out += bytes(ln * 2); op += ln * 2
+                    out += bytes(ln * 2)
+                    op += ln * 2
                 else:
                     src = op - dist * 2
                     for _ in range(ln):
-                        out += out[src:src+2]; op += 2; src += 2
+                        out += out[src:src + 2]
+                        op += 2
+                        src += 2
             else:
-                out += buf[p:p+2]; p += 2; op += 2
+                out += buf[p:p + 2]
+                p += 2
+                op += 2
     raise ValueError(f"Failed to decode SFA1 stream @ 0x{off:x}")
 
 
@@ -100,7 +119,11 @@ def encode_sfa_chr_dsm(idx: int, name: str, blob: bytes, pd: int, bt: int, pt: i
     cache_m = os.path.join(CACHE_DIR, f"PL{idx:02X}.json")
     if os.path.exists(cache_p) and os.path.exists(cache_m):
         meta = json.load(open(cache_m))
-        if meta.get("restored_frames", []) == restore_list and meta.get("dsm_verified", False):
+        if (
+            meta.get("restored_frames", []) == restore_list
+            and meta.get("dsm_verified", False)
+            and meta.get("fmt") == "dsm1_4b_v2"
+        ):
             return open(cache_p, "rb").read(), meta["bt"], meta["pt"], meta.get("restored_tiles", 0)
 
     n_body = (pt - bt) // 28
@@ -114,7 +137,6 @@ def encode_sfa_chr_dsm(idx: int, name: str, blob: bytes, pd: int, bt: int, pt: i
     if restore_list:
         cps2 = get_cps2()
         assert len(cps2.char_sprs[idx]) == n_body, f"{name}: CPS2 frame count {len(cps2.char_sprs[idx])} != PS1 {n_body}"
-        # Sanity-check our CPS2->PS1 composer against the first untouched hi==0 stock frame!
         for probe_fi in range(n_body):
             if probe_fi in restore_set:
                 continue
@@ -151,7 +173,7 @@ def encode_sfa_chr_dsm(idx: int, name: str, blob: bytes, pd: int, bt: int, pt: i
         assert len(raw) % 128 == 0
         ts = []
         for o in range(0, len(raw), 128):
-            t = raw[o:o+128]
+            t = raw[o:o + 128]
             ts.append(t)
             if t not in uniq:
                 uniq[t] = len(u_tiles)
@@ -178,49 +200,46 @@ def encode_sfa_chr_dsm(idx: int, name: str, blob: bytes, pd: int, bt: int, pt: i
 
     verify_dsm_roundtrip(model_raw, u_tiles, u_streams)
 
-    # Pack new CHR: [model_raw (4B aligned)] + [body chunks] + [restored chunks] + [proj chunks] + 4B pad + [body_tbl] + [proj_tbl]
+    # Pack new CHR: [model_raw (4B aligned; +4 = chunks_start)] + [4B-aligned >=8B chunks] + 0xFFFF sentinel + 4B pad + [body_tbl] + [proj_tbl]
     out = bytearray(model_raw)
     if len(out) & 3:
         out += bytes(4 - (len(out) & 3))
+    chunks_start = len(out)
+    struct.pack_into("<I", out, 4, chunks_start)
+
+    def emit_chunk(ts: list[bytes]) -> int:
+        if len(out) & 3:
+            out.extend(bytes(4 - (len(out) & 3)))
+        c_off = len(out)
+        out.extend(struct.pack("<H", len(ts)))
+        for t in ts:
+            out.extend(u_streams[uniq[t]])
+        if len(out) - c_off < 8:
+            out.extend(bytes(8 - (len(out) - c_off)))
+        if len(out) & 3:
+            out.extend(bytes(4 - (len(out) & 3)))
+        return c_off
 
     b_new_off: dict[int, int] = {}
     for uo in b_offs:
-        if len(out) & 1:
-            out.append(0)  # keep 2-byte aligned for lhu n_tiles!
-        b_new_off[uo] = len(out)
-        ts = b_chunks[uo]
-        out += struct.pack("<H", len(ts))
-        for t in ts:
-            out += u_streams[uniq[t]]
+        b_new_off[uo] = emit_chunk(b_chunks[uo])
 
     r_new_off: dict[int, int] = {}
     for fi in restore_list:
-        if len(out) & 1:
-            out.append(0)
-        r_new_off[fi] = len(out)
-        ts = r_chunks[fi]
-        out += struct.pack("<H", len(ts))
-        for t in ts:
-            out += u_streams[uniq[t]]
+        r_new_off[fi] = emit_chunk(r_chunks[fi])
 
     p_new_off: dict[int, int] = {}
     for uo in p_offs:
-        if len(out) & 1:
-            out.append(0)
-        p_new_off[uo] = len(out)
-        ts = p_chunks[uo]
-        out += struct.pack("<H", len(ts))
-        for t in ts:
-            out += u_streams[uniq[t]]
+        p_new_off[uo] = emit_chunk(p_chunks[uo])
 
-    out += b"\x00\x00\x00\x00"
+    out += b"\xff\xff\x00\x00"  # chunk-list terminator for 8 MB raw pre-decoder
+    out += b"\x00\x00\x00\x00"  # lookahead safety pad for DSM1 16-bit refill
     if len(out) & 3:
         out += bytes(4 - (len(out) & 3))
 
     new_bt = len(out)
     for j in range(n_body):
         if j in restore_set:
-            # hi = 0 (unflipped canonical CPS2 frame) + new_off + 24-byte CPS2 record tail
             out += struct.pack("<I", r_new_off[j]) + restored_recs[j]
         else:
             rec = bytearray(blob[bt + j * 28 : bt + (j + 1) * 28])
@@ -241,40 +260,49 @@ def encode_sfa_chr_dsm(idx: int, name: str, blob: bytes, pd: int, bt: int, pt: i
         {
             "bt": new_bt,
             "pt": new_pt,
+            "chunks_start": chunks_start,
             "restored_frames": restore_list,
             "restored_tiles": restored_tiles,
             "dsm_verified": True,
+            "fmt": "dsm1_4b_v2",
         },
         open(cache_m, "w"),
     )
     return new_bytes, new_bt, new_pt, restored_tiles
 
 
-def assemble_sfa_dsm() -> bytes:
-    src = os.path.join(ROOT, "asm", "sfa_dsm.S")
-    obj = os.path.join(ROOT, "work", "sfa_dsm.o")
-    elf = os.path.join(ROOT, "work", "sfa_dsm.elf")
-    out = os.path.join(ROOT, "work", "sfa_dsm.bin")
+def assemble_sfa_dsm() -> tuple[bytes, int, int]:
+    src = str(paths.ROOT / "asm" / "sfa_dsm.S")
+    os.makedirs(paths.WORK, exist_ok=True)
+    obj = str(paths.WORK / "sfa_dsm.o")
+    elf = str(paths.WORK / "sfa_dsm.elf")
+    out = str(paths.WORK / "sfa_dsm.bin")
     subprocess.run([GCC, "-c", "-march=r3000", "-EL", "-G0", src, "-o", obj], check=True)
     subprocess.run([LD, f"-Ttext=0x{CODE_CAVE_VA:x}", obj, "-o", elf], check=True)
     subprocess.run([OBJCOPY, "-O", "binary", "-j", ".text", elf, out], check=True)
     code = open(out, "rb").read()
     assert len(code) <= CODE_CAVE_MAX
-    print(f"[asm] sfa_dsm.bin: {len(code)} B (max {CODE_CAVE_MAX} B, linked @ 0x{CODE_CAVE_VA:08x})")
-    return code
+    syms = build_ex.nm_symbols(NM, elf)
+    dsm_dec_va = syms["dsm_dec"]
+    dsm_calls_va = syms["sfa_dsm_calls"]
+    print(f"[asm] sfa_dsm.bin: {len(code)} B (max {CODE_CAVE_MAX} B, linked @ 0x{CODE_CAVE_VA:08x}, dsm_dec=0x{dsm_dec_va:08x})")
+    return code, dsm_dec_va, dsm_calls_va
 
 
-def main():
-    dsm_code = assemble_sfa_dsm()
-    d = Disc(DISC_BIN)
+def main() -> None:
+    dsm_code, dsm_dec_va, _dsm_calls_va = assemble_sfa_dsm()
+    d = Disc(str(paths.IMAGE_BIN))
     fmap = {full: (lba, sz) for full, lba, sz, fl in d.walk() if not (fl & 2)}
 
     exe_lba, exe_sz = fmap["SLUS_001.97"]
     exe = bytearray(d.read(exe_lba, exe_sz))
+
     def va2off(va: int) -> int:
         return 0x800 + (va - T_ADDR)
+
     def r32(va: int) -> int:
         return struct.unpack_from("<I", exe, va2off(va))[0]
+
     def w32(va: int, val: int) -> None:
         struct.pack_into("<I", exe, va2off(va), val & 0xFFFFFFFF)
 
@@ -303,12 +331,12 @@ def main():
         if i < 13:
             playable_sizes.append((len(new_chr), fname))
 
-        # Update SLUS_001.97 per-char offsets (proj_data_off = 0 so body & proj share DSM1 model @ 0!)
         w32(PROJ_DATA_VA + i * 4, 0)
         w32(BODY_TBL_VA + i * 4, new_bt)
         w32(PROJ_TBL_VA + i * 4, new_pt)
 
-        tot_old += old_sz; tot_new += len(new_chr)
+        tot_old += old_sz
+        tot_new += len(new_chr)
         rf = len(cps2_sfa.RESTORE_FRAMES.get(i, []))
         tot_restored_frames += rf
         tot_restored_tiles += r_tiles
@@ -343,20 +371,16 @@ def main():
     w32(HOOK_VA + 4, 0x00000000)
 
     # Inject EX Options + Built-in Achievements + 8 MB RAM CD Cache safely at 0x801d6800
-    # (zero-ref RAM gap 0x801d6300..0x801dce00, completely outside live SFA1 BSS 0x801d5ea0..0x801d62b0!).
-    # Payload rides in SLUS_001.97's unused zero gap 0x80141800..0x80146700 (20,224 B) and is copied
-    # to 0x801d6800 (and source zeroed back) by the boot stub at 0x801d6300.
-    sys.path.insert(0, os.path.join(ROOT, "common", "ex_ach"))
-    import build_ex
-    nm = PATHS["mips"] + "nm.exe"
     ex_src = 0x80141800
     ex_dst = 0x801D6800
     stub_va = 0x801D6300
     ex_bin, ex_entry, ex_end = build_ex.build_ex_ach(
-        GCC, LD, OBJCOPY, nm,
-        os.path.join(ROOT, "common", "ex_ach"),
-        os.path.join(ROOT, "asm", "sfa_port.c"),
-        ex_dst, os.path.join(ROOT, "work"), tag="sfa_ex",
+        ex_dir=str(paths.ROOT / "common" / "ex_ach"),
+        port_c=str(paths.ROOT / "asm" / "sfa_port.c"),
+        base_va=ex_dst,
+        work_dir=str(paths.WORK),
+        extra_defs=[f"SFA_DSM_DEC_VA=0x{dsm_dec_va:08x}u"],
+        tag="sfa_ex",
     )
     assert len(ex_bin) <= (0x80146700 - ex_src), f"sfa_ex image too big for staging: {len(ex_bin)} B"
     assert ex_end <= 0x801DC000, f"sfa_ex overflowed RAM gap: 0x{ex_end:08x}"
@@ -365,11 +389,7 @@ def main():
     exe[src_off : src_off + len(ex_bin)] = ex_bin
 
     # Resolve 8 MB RAM CD cache hook entry points from sfa_ex.elf
-    ex_syms = {}
-    for line in subprocess.check_output([nm, os.path.join(ROOT, "work", "sfa_ex.elf")], text=True).splitlines():
-        parts = line.split()
-        if len(parts) == 3:
-            ex_syms[parts[2]] = int(parts[0], 16) & 0xFFFFFFFF
+    ex_syms = build_ex.nm_symbols(NM, str(paths.WORK / "sfa_ex.elf"))
     cd_read_hook_va = ex_syms["sfa_cd_read_hook"]
     cd_done_hook_va = ex_syms["sfa_cd_done_hook"]
 
@@ -395,9 +415,12 @@ def main():
     w32(0x8014853C, 0x00000000)
     print(f"[ram8] Hooked cd_read_file 0x80147f58 -> 0x{cd_read_hook_va:08x}, cd_is_done 0x80148538 -> 0x{cd_done_hook_va:08x}")
 
+    # Upgrade gameplay S00 VAB sound banks from CPS2 QSound ROMs (graceful skip if sfa.zip absent)
+    s00_updates, _audio_summary = audio_sfa.upgrade_all_s00(
+        d, fmap, SFA_ZIP, cache_dir=str(paths.WORK / "s00_cache")
+    )
+
     # Update BIN/DEMO.BIN's 5 hardcoded attract-mode CHR pointer tables at 0xc320..0xc370
-    # (PL00 Ryu, PL01 Ken, PL03 Charlie, PL04 Adon, PL07 Guy; base = 0x8006a0a8).
-    # Without this, attract mode reads stale stock body_tbl/proj_tbl pointers past DSM1 EOF and freezes!
     demo_lba, demo_sz = fmap["BIN/DEMO.BIN"]
     demo = bytearray(d.read(demo_lba, demo_sz))
     demo_chars = [0, 1, 3, 4, 7]
@@ -407,27 +430,29 @@ def main():
         assert base == 0x8006A0A8, f"Unexpected DEMO.BIN base @ 0x{off:x}: 0x{base:08x}"
         new_bt, new_pt = new_char_offs[ci]
         struct.pack_into("<4I", demo, off, base, base, base + new_bt, base + new_pt)
-    print(f"[demo] Patched BIN/DEMO.BIN 5 attract-mode CHR tables (PL00/01/03/04/07 @ 0xc320..0xc370)")
+    print("[demo] Patched BIN/DEMO.BIN 5 attract-mode CHR tables (PL00/01/03/04/07 @ 0xc320..0xc370)")
+    d.close()
 
-    # Write build/sfa_fast.bin + .cue
-    os.makedirs(BUILD_DIR, exist_ok=True)
-    out_bin = os.path.join(BUILD_DIR, "sfa_fast.bin")
-    out_cue = os.path.join(BUILD_DIR, "sfa_fast.cue")
-    shutil.copy2(DISC_BIN, out_bin)
-    cue_txt = open(DISC_CUE, "r", encoding="utf-8").read().replace("sfa.bin", "sfa_fast.bin")
+    # Write build/sfa_fast.bin + .cue via pepa.disc.iso9660.IsoImage
+    os.makedirs(paths.BUILD, exist_ok=True)
+    out_bin = str(paths.OUT_BIN)
+    out_cue = str(paths.OUT_CUE)
+    prepare_output(str(paths.IMAGE_BIN), out_bin, fresh=True)
+    cue_txt = open(paths.IMAGE_CUE, "r", encoding="utf-8").read().replace("sfa.bin", paths.OUT_BIN.name)
     open(out_cue, "w", encoding="utf-8").write(cue_txt)
 
-    with open(out_bin, "r+b") as f:
-        psx_disc.write_file_sectors(f, exe_lba, bytes(exe))
-        psx_disc.write_file_sectors(f, demo_lba, bytes(demo))
+    with IsoImage(out_bin, writable=True) as img:
+        img.write_sectors(exe_lba, bytes(exe), eof=True, zero_tail=True)
+        img.write_sectors(demo_lba, bytes(demo), eof=True, zero_tail=True)
+        for _s00_name, (s00_lba, new_s00) in s00_updates.items():
+            img.write_sectors(s00_lba, new_s00, eof=True, zero_tail=True)
         dir_updates = {}
         for fname, (lba, new_chr) in chr_updates.items():
-            psx_disc.write_file_sectors(f, lba, new_chr)
+            img.write_sectors(lba, new_chr, eof=True, zero_tail=True)
             dir_updates[fname] = (lba, len(new_chr))
-        chr_lba, chr_sz = psx_disc.find_dir_lba(f, "CHAR")
-        n_dir = psx_disc.update_dir_entries(f, chr_lba, chr_sz, dir_updates)
+        n_dir = img.update_dir_entries("CHAR", dir_updates)
         assert n_dir == len(dir_updates)
-    print(f"[done] Built {out_bin} (14 CHRs compressed with DSM1, SLUS_001.97 patched!)")
+    print(f"[done] Built {out_bin} (14 CHRs DSM1 + {len(s00_updates)} S00 QSound banks + SLUS_001.97 patched!)")
 
 
 if __name__ == "__main__":

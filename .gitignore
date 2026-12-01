@@ -5,6 +5,13 @@
 /build/
 /work/
 /release/
+*.bin
+*.cue
+*.iso
+*.chd
+*.mcd
+*.state
+*.srm
 
 # Arcade-derived data
 *.npy
@@ -16,10 +23,12 @@
 
 __pycache__/
 *.pyc
+.venv/
 
-# Machine-specific tool paths (see local_paths.example.json)
+# Machine-specific tool paths
 /local_paths.json
 
-# Test screenshots
+# Test screenshots & golden PNGs (pixel hashes live in tests/expected.json)
+tests/golden/*.png
 tools/**/*.png
 common/**/*.png

@@ -3,6 +3,14 @@
  * for MODE SELECT, EX OPTIONS, ACHIEVEMENTS, and lightweight zero-DrawSync in-battle popups!
  */
 #include "ex_ach.h"
+/* psx_osd.h already provides stdint typedefs (unsigned int vs gcc's long unsigned int) */
+#ifndef _GCC_STDINT_H
+#define _GCC_STDINT_H
+#endif
+#ifndef _STDINT_H
+#define _STDINT_H
+#endif
+#include "psx_ram8.h"
 
 #define ORIG_PUTDISPENV    0x8013A660u
 #define ORIG_DRAWSYNC      0x80139E94u
@@ -43,12 +51,27 @@
 #define SFA_CD_FILE_SIZE   0x8018ADA4u
 
 #define RAM8_HDR_VA        0x80200000u
-#define RAM8_ARENA_VA      0x80201000u
+#define RAM8_HDR_SIZE      0x00002000u /* 8 KB metadata header */
+#define RAM8_RAW_SLOT0_VA  0x80202000u /* 1,245,184 B (max fighter PL09 = 1,232,128 B) */
+#define RAM8_RAW_SLOT1_VA  0x80332000u /* 1,245,184 B */
+#define RAM8_RAW_SLOT_SIZE 0x00130000u
+#define RAM8_PIN_VA        0x80462000u /* 2,195,456 B pinned hot common files (NEVER evicted) */
+#define RAM8_PIN_SIZE      0x00218000u
+#define RAM8_DYN_VA        0x8067A000u /* 1,466,368 B dynamic ring/LRU cache (fighters + stages) */
+#define RAM8_DYN_SIZE      0x00166000u
 #define RAM8_ARENA_END     0x807E0000u /* 128 KB safety margin below 8 MB BIOS stack */
-#define RAM8_ARENA_SIZE    (RAM8_ARENA_END - RAM8_ARENA_VA) /* 6,287,360 B (~6 MB) */
-#define RAM8_MAGIC         0x53464138u  /* 'SFA8' */
-#define RAM8_MAX_SLOTS     96u
-#define RAM8_MAX_FILE      0x200000u    /* never cache files > 2 MB (e.g. STR video) */
+#define RAM8_MAGIC         0x53464138u /* 'SFA8' */
+#define RAM8_RAW_MAGIC     0x52415738u /* '8WAR' */
+#define RAM8_DSM_MAGIC     0x314D5344u /* 'DSM1' */
+#define RAM8_MAX_SLOTS     128u
+#define RAM8_MAX_FILE      0x140000u   /* never cache files > 1.25 MB (e.g. STR video) */
+#define RAM8_FLAG_PIN      1u
+
+#ifndef SFA_DSM_DEC_VA
+#define SFA_DSM_DEC_VA     0x801D4000u
+#endif
+
+typedef void (*dsm_dec_fn)(const uint8_t *stream, uint8_t *dst, uint32_t nbytes, const uint8_t *model);
 
 typedef struct {
     uint32_t lba;
@@ -57,26 +80,47 @@ typedef struct {
 } sfa_ftbl_t;
 
 typedef struct {
+    uint32_t lba;        /* ISO LBA key (0 = empty) */
+    uint32_t size;       /* exact byte size */
+    uint32_t base_va;    /* RAM8_RAW_SLOT0_VA or RAM8_RAW_SLOT1_VA */
+    uint32_t used_bytes; /* n_tiles * 128 */
+    uint32_t last_dst;   /* lower-RAM CHR load address */
+    uint32_t last_end;   /* lower-RAM CHR end address */
+    uint32_t use_seq;    /* LRU sequence counter */
+    uint32_t n_tiles;    /* total pre-decoded 128B tiles */
+} ram8_raw_bank_t; /* 32 B */
+
+typedef struct {
     uint32_t lba;       /* ISO LBA key (0 = empty) */
     uint32_t size;      /* exact byte size from file table */
     uint32_t first4;    /* expected first 4 bytes */
     uint32_t cksum;     /* 32-bit word checksum */
-    uint32_t offset;    /* byte offset into RAM8_ARENA_VA (4B aligned) */
+    uint32_t va;        /* absolute upper-RAM VA (4B aligned) */
     uint32_t alloc_len; /* 4B-aligned byte length */
-    uint32_t seq;       /* monotonic insert sequence for oldest-slot eviction */
-} ram8_slot_t; /* 28 B * 96 = 2688 B */
+    uint32_t seq;       /* monotonic insert/access sequence */
+    uint32_t flags;     /* bit 0: pinned (never evicted) */
+} ram8_slot_t; /* 32 B * 128 = 4096 B */
 
 typedef struct {
-    uint32_t magic;      /* RAM8_MAGIC */
-    uint32_t head;       /* ring write cursor [0..RAM8_ARENA_SIZE) */
-    uint32_t seq;        /* monotonic insert counter */
-    uint32_t hits;       /* cache hit count */
-    uint32_t misses;     /* cache miss count (stored) */
-    uint32_t evictions;  /* evicted slot count */
-    uint32_t cksum_fail; /* checksum verification failures */
-    uint32_t bytes_hit;  /* total bytes served from 8 MB RAM */
-    ram8_slot_t slots[RAM8_MAX_SLOTS];
-} ram8_hdr_t; /* 32 + 2688 = 2720 B <= 4096 B */
+    uint32_t magic;         /* +0x00: RAM8_MAGIC ('SFA8') */
+    uint32_t pin_head;      /* +0x04: bump cursor in Pinned Zone [0..RAM8_PIN_SIZE) */
+    uint32_t dyn_head;      /* +0x08: ring cursor in Dynamic Zone [0..RAM8_DYN_SIZE) */
+    uint32_t seq;           /* +0x0C: monotonic sequence counter */
+    uint32_t hits;          /* +0x10: total CD cache hits */
+    uint32_t misses;        /* +0x14: total CD cache misses stored */
+    uint32_t evictions;     /* +0x18: evicted dynamic slots */
+    uint32_t cksum_fail;    /* +0x1C: checksum verification failures (must stay 0!) */
+    uint32_t raw_hits;      /* +0x20: '8WAR' fast raw sprite blits (incremented by sfa_dsm.S) */
+    uint32_t reserved_24;   /* +0x24: reserved */
+    uint32_t raw_decodes;   /* +0x28: fighter CHRs freshly pre-decoded to raw */
+    uint32_t raw_reuses;    /* +0x2C: fighter CHRs reused from raw slot (0 tile decodes!) */
+    uint32_t raw_tiles_dec; /* +0x30: total 128B tiles pre-decoded into upper RAM */
+    uint32_t bytes_hit;     /* +0x34: total CD bytes served from 8 MB RAM */
+    uint32_t pin_hits;      /* +0x38: CD hits served from Pinned Zone */
+    uint32_t dyn_hits;      /* +0x3C: CD hits served from Dynamic Zone */
+    ram8_raw_bank_t raw_banks[2];
+    ram8_slot_t     slots[RAM8_MAX_SLOTS];
+} ram8_hdr_t; /* 64 + 64 + 4096 = 4224 B <= 8192 B */
 
 /* Native SFA1 Mode Select / Option / Battle 8x8 palette attributes */
 #define PAL_GOLD           0x0000u      /* bright gold (selected item / popup header) */
@@ -216,42 +260,18 @@ static uint8_t  s_ram8_state;      /* 0 = unprobed, 1 = 2 MB, 2 = 8 MB */
 static uint8_t  s_ram8_inited;     /* 0 = upper RAM not yet invalidated this boot */
 static uint8_t  s_pend_valid;      /* 1 = CD miss in flight, capture on cd_is_done */
 static volatile uint32_t s_ram8_probe_word;
+static uint32_t s_pend_fid;
 static uint32_t s_pend_lba;
 static uint32_t s_pend_sz;
 static uint32_t s_pend_first4;
 static uint32_t s_pend_dst;
 static uint32_t s_hooks_keep;
 
-/* ---------------- Non-Invasive 8 MB RAM Probe & 6 MB CD Cache ---------------- */
+/* ---------------- Non-Invasive 8 MB RAM Probe, Raw Tile Engine & Pinned/LRU CD Cache ---------------- */
 
 static uint8_t psx_has_8mb(void) {
     if (s_ram8_state != 0u) return (s_ram8_state == 2u) ? 1u : 0u;
-
-    *(volatile uint32_t *)0x1F801060u = 0x0B88u; /* BIOS RAM_SIZE 8 MB window */
-
-    /* 1. Read-only 32-word mirror check against static EXE code (writes NOTHING above 2 MB on real 2 MB consoles!) */
-    const volatile uint32_t *c_lo = (const volatile uint32_t *)STATIC_EXE_CODE_VA;
-    const volatile uint32_t *c_hi = (const volatile uint32_t *)(STATIC_EXE_CODE_VA + 0x200000u);
-    int i;
-    for (i = 0; i < 32 && c_lo[i] == c_hi[i]; i++) ;
-    if (i == 32) {
-        s_ram8_state = 1u;
-        return 0u;
-    }
-
-    /* 2. Write/read-back at +2M, +4M, +6M of a safe word below 2 MB with BIOS ROM read to drain R3000A write buffer */
-    volatile uint32_t *lo = &s_ram8_probe_word;
-    uint32_t l = *lo, pat = ~l;
-    int ok = 1;
-    for (int k = 1; k < 4 && ok; k++) {
-        volatile uint32_t *hi = (volatile uint32_t *)((uint32_t)lo + (uint32_t)k * 0x200000u);
-        uint32_t keep = *hi;
-        *hi = pat;
-        (void)*(volatile uint32_t *)0xBFC00000u; /* drain write buffer on real PS1 */
-        if (*hi != pat || *lo != l) ok = 0;
-        *lo = l;
-        *hi = keep;
-    }
+    int ok = psx_probe_8mb_default(&s_ram8_probe_word);
     s_ram8_state = ok ? 2u : 1u;
     return ok ? 1u : 0u;
 }
@@ -259,13 +279,58 @@ static uint8_t psx_has_8mb(void) {
 static ram8_hdr_t *ram8_get_hdr(void) {
     ram8_hdr_t *hdr = (ram8_hdr_t *)RAM8_HDR_VA;
     if (!s_ram8_inited) {
-        /* Unconditionally clear 4 KB upper-RAM header on first boot so stale MiSTer/emu RAM is invalidated */
+        /* Unconditionally clear 8 KB upper-RAM header on first boot so stale MiSTer/emu RAM is invalidated */
         volatile uint32_t *p = (volatile uint32_t *)RAM8_HDR_VA;
-        for (uint32_t i = 0; i < 1024u; i++) p[i] = 0u;
+        for (uint32_t i = 0; i < (RAM8_HDR_SIZE >> 2); i++) p[i] = 0u;
         hdr->magic = RAM8_MAGIC;
+        hdr->raw_banks[0].base_va = RAM8_RAW_SLOT0_VA;
+        hdr->raw_banks[1].base_va = RAM8_RAW_SLOT1_VA;
         s_ram8_inited = 1u;
     }
     return hdr;
+}
+
+/* Hot CharSel + Battle Common files: pinned permanently in RAM8_PIN_VA (never evicted!) */
+static uint8_t ram8_is_pin_fid(uint32_t fid) {
+    switch (fid) {
+        case 18u:  /* BIN/DEMO.BIN */
+        case 38u:  /* BIN/SELECT.BIN */
+        case 50u:  /* S00/COMMON.S00 */
+        case 82u:  /* S00/ZERO.SEP */
+        case 96u:  /* CHAR/EFCT.COL */
+        case 97u:  /* CHAR/EFCT.PAT */
+        case 98u:  /* CHAR/EFCT.PIX */
+        case 218u: /* CHAR/P_SELECT.COL */
+        case 301u: /* CHAR/SELECT.PAT */
+        case 302u: /* CHAR/SELECT.PIX */
+        case 303u: /* CHAR/SELECT2.BPF */
+        case 305u: /* CHAR/SELECT2.MAP */
+        case 307u: /* CHAR/SELECTUS.BPF */
+        case 308u: /* CHAR/SELECTUS.MAP */
+        case 309u: /* CHAR/SEL_PL.PAC */
+        case 310u: /* CHAR/SHADOW.PAT */
+        case 311u: /* CHAR/SHADOW.PIX */
+        case 312u: /* CHAR/SIGN.PAC */
+        case 313u: /* CHAR/SIGN.PI3 */
+        case 417u: /* CHAR/VSSELECT.BPF */
+        case 418u: /* CHAR/VSSELECT.MAP */
+        case 419u: /* CHAR/V_SELECT.COL */
+            return 1u;
+        default:
+            return 0u;
+    }
+}
+
+/* One-shot intro / ending / ranking / FMV files: skip caching so they never pollute Dynamic Zone */
+static uint8_t ram8_is_skip_fid(uint32_t fid) {
+    if (fid >= 61u && fid <= 66u) return 1u;   /* S00/OP_*.S00 */
+    if (fid >= 258u && fid <= 296u) return 1u; /* CHAR/RANKPL*.* */
+    if (fid >= 402u && fid <= 415u) return 1u; /* CHAR/U_ENDM*.PIX + U_RETRY */
+    if (fid == 14u || fid == 15u || fid == 19u || fid == 103u ||
+        fid == 144u || fid == 420u || fid == 421u || fid == 429u) {
+        return 1u;
+    }
+    return 0u;
 }
 
 static uint32_t wcopy_cksum(uint32_t *dst, const uint32_t *src, uint32_t nwords) {
@@ -308,6 +373,140 @@ static void psx_flush_cache(void) {
     );
 }
 
+/* Pre-decode a DSM1 fighter CHR in lower RAM into one of the two 1.25 MB upper-RAM raw tile banks
+ * (or reuse an already-decoded bank for rematch / mirror match / Arcade P1!), then stamp chunk
+ * headers in-place with raw_ptr and mark magic = '8WAR' so sfa_dsm.S runs ZERO DSM1 decompression!
+ */
+static void ram8_prepare_chr(uint32_t lba, uint32_t chr_va, uint32_t sz) {
+    if (sz < 4200u || (chr_va & 3u) != 0u) return;
+    if (*(const volatile uint32_t *)chr_va != RAM8_DSM_MAGIC) return;
+
+    uint32_t chunks_start = *(const volatile uint32_t *)(chr_va + 4u);
+    if (chunks_start < 4172u || chunks_start >= sz || (chunks_start & 3u) != 0u) return;
+
+    /* Pass 1: atomic bounds & total-tile pre-scan (never modifies chr_va unless 100% valid!) */
+    uint32_t p = chunks_start;
+    uint32_t tot_tiles = 0u;
+    while (1) {
+        if (p + 4u > sz) return;
+        uint16_t nt = *(const uint16_t *)(chr_va + p);
+        if (nt == 0xFFFFu) break;
+        if (nt > 512u) return;
+        uint32_t cur = p + 2u;
+        for (uint32_t t = 0u; t < nt; t++) {
+            if (cur >= sz) return;
+            uint32_t slen = *(const uint8_t *)(chr_va + cur);
+            cur += 1u + slen;
+            if (cur > sz) return;
+        }
+        tot_tiles += nt;
+        uint32_t next_p = (cur + 3u) & ~3u;
+        if (next_p < p + 8u) next_p = p + 8u;
+        p = next_p;
+    }
+    uint32_t raw_bytes = tot_tiles << 7;
+    if (tot_tiles == 0u || raw_bytes > RAM8_RAW_SLOT_SIZE) return;
+
+    ram8_hdr_t *hdr = ram8_get_hdr();
+    int bank_idx = -1;
+    int reused = 0;
+
+    /* Check if this exact fighter CHR is ALREADY pre-decoded in bank 0 or bank 1! */
+    for (int k = 0; k < 2; k++) {
+        ram8_raw_bank_t *b = &hdr->raw_banks[k];
+        if (b->lba == lba && b->size == sz && b->n_tiles == tot_tiles) {
+            bank_idx = k;
+            reused = 1;
+            break;
+        }
+    }
+
+    if (bank_idx < 0) {
+        uint32_t chr_end = chr_va + sz;
+        /* Rule 1: exact lower-RAM address replacement (same fighter slot being overwritten) */
+        for (int k = 0; k < 2; k++) {
+            if (hdr->raw_banks[k].lba != 0u && hdr->raw_banks[k].last_dst == chr_va) {
+                bank_idx = k;
+                break;
+            }
+        }
+        /* Rule 2: empty bank */
+        if (bank_idx < 0) {
+            for (int k = 0; k < 2; k++) {
+                if (hdr->raw_banks[k].lba == 0u) {
+                    bank_idx = k;
+                    break;
+                }
+            }
+        }
+        /* Rule 3: lower-RAM region overlap (e.g. Arcade Stage 2 overwriting P2 buffer while P1 stays live!) */
+        if (bank_idx < 0) {
+            for (int k = 0; k < 2; k++) {
+                ram8_raw_bank_t *b = &hdr->raw_banks[k];
+                if (b->last_dst < chr_end && chr_va < b->last_end) {
+                    bank_idx = k;
+                    break;
+                }
+            }
+        }
+        /* Rule 4: LRU fallback */
+        if (bank_idx < 0) {
+            bank_idx = (hdr->raw_banks[0].use_seq <= hdr->raw_banks[1].use_seq) ? 0 : 1;
+        }
+    }
+
+    ram8_raw_bank_t *bank = &hdr->raw_banks[bank_idx];
+    uint32_t raw_cur = bank->base_va;
+    dsm_dec_fn dec = (dsm_dec_fn)SFA_DSM_DEC_VA;
+
+    /* Save scratchpad row ring around assembly dsm_dec calls */
+    uint32_t sp_save0 = 0u, sp_save1 = 0u;
+    if (!reused) {
+        sp_save0 = *(volatile uint32_t *)0x1F8003F0u;
+        sp_save1 = *(volatile uint32_t *)0x1F8003F4u;
+    }
+
+    /* Pass 2: decode each unique tile (if not reused) and stamp in-place raw_ptr @ chunk+4 */
+    p = chunks_start;
+    while (1) {
+        uint16_t nt = *(const uint16_t *)(chr_va + p);
+        if (nt == 0xFFFFu) break;
+        uint32_t cur = p + 2u;
+        uint32_t chunk_raw = raw_cur;
+        for (uint32_t t = 0u; t < nt; t++) {
+            uint32_t slen = *(const uint8_t *)(chr_va + cur);
+            if (!reused) {
+                dec((const uint8_t *)(chr_va + cur + 1u), (uint8_t *)raw_cur, 128u, (const uint8_t *)chr_va);
+            }
+            cur += 1u + slen;
+            raw_cur += 128u;
+        }
+        uint32_t next_p = (cur + 3u) & ~3u;
+        if (next_p < p + 8u) next_p = p + 8u;
+        *(uint32_t *)(chr_va + p + 4u) = chunk_raw;
+        p = next_p;
+    }
+
+    if (!reused) {
+        *(volatile uint32_t *)0x1F8003F0u = sp_save0;
+        *(volatile uint32_t *)0x1F8003F4u = sp_save1;
+        bank->lba        = lba;
+        bank->size       = sz;
+        bank->used_bytes = raw_bytes;
+        bank->last_dst   = chr_va;
+        bank->last_end   = chr_va + sz;
+        bank->n_tiles    = tot_tiles;
+        hdr->raw_decodes++;
+        hdr->raw_tiles_dec += tot_tiles;
+    } else {
+        hdr->raw_reuses++;
+    }
+    bank->use_seq = ++hdr->seq;
+
+    /* Flip header magic from 'DSM1' -> '8WAR' so sfa_dsm.S takes the 32-word raw-copy fast path! */
+    *(volatile uint32_t *)chr_va = RAM8_RAW_MAGIC;
+}
+
 /* Trampoline to original 0x80147F58 (executes displaced prologue instructions and jumps to 0x80147F60) */
 extern void sfa_cd_read_orig(int file_id, void *dst);
 __asm__(
@@ -322,30 +521,51 @@ __asm__(
     ".set pop\n"
 );
 
-static void ram8_store(uint32_t lba, uint32_t sz, uint32_t first4, uint32_t src_va) {
+static void ram8_store(uint32_t fid, uint32_t lba, uint32_t sz, uint32_t first4, uint32_t src_va) {
     uint32_t alloc_len = (sz + 3u) & ~3u;
-    if (alloc_len == 0u || alloc_len > RAM8_MAX_FILE || alloc_len > RAM8_ARENA_SIZE) return;
+    if (alloc_len == 0u || alloc_len > RAM8_MAX_FILE) return;
     if ((src_va & 3u) != 0u || src_va < 0x80010000u || src_va >= 0x80200000u) return;
     if (src_va + alloc_len > 0x80200000u) return;
     if (*(const volatile uint32_t *)src_va != first4) return;
+    if (ram8_is_skip_fid(fid)) return;
 
     ram8_hdr_t *hdr = ram8_get_hdr();
-    uint32_t pos = hdr->head;
-    if (pos + alloc_len > RAM8_ARENA_SIZE) pos = 0u;
-    uint32_t a0 = pos;
-    uint32_t a1 = pos + alloc_len;
+    uint8_t want_pin = ram8_is_pin_fid(fid);
 
-    /* Evict any duplicate LBA or ring-overlapping slots before writing */
+    /* Never re-store an already-pinned file */
+    for (uint32_t i = 0u; i < RAM8_MAX_SLOTS; i++) {
+        ram8_slot_t *s = &hdr->slots[i];
+        if (s->lba == lba && (s->flags & RAM8_FLAG_PIN)) return;
+    }
+
+    uint32_t target_va = 0u;
+    uint32_t flags = 0u;
+
+    if (want_pin && hdr->pin_head + alloc_len <= RAM8_PIN_SIZE) {
+        target_va = RAM8_PIN_VA + hdr->pin_head;
+        flags = RAM8_FLAG_PIN;
+    } else {
+        if (alloc_len > RAM8_DYN_SIZE) return;
+        uint32_t pos = hdr->dyn_head;
+        if (pos + alloc_len > RAM8_DYN_SIZE) pos = 0u;
+        target_va = RAM8_DYN_VA + pos;
+    }
+
+    uint32_t a0 = target_va;
+    uint32_t a1 = target_va + alloc_len;
+
+    /* Evict any duplicate LBA or overlapping dynamic slot (NEVER evict pinned slots!) */
     int free_idx = -1;
     uint32_t oldest_seq = 0xFFFFFFFFu;
-    int oldest_idx = 0;
-    for (uint32_t i = 0; i < RAM8_MAX_SLOTS; i++) {
+    int oldest_idx = -1;
+    for (uint32_t i = 0u; i < RAM8_MAX_SLOTS; i++) {
         ram8_slot_t *s = &hdr->slots[i];
         if (s->lba == 0u) {
             if (free_idx < 0) free_idx = (int)i;
             continue;
         }
-        uint32_t b0 = s->offset;
+        if (s->flags & RAM8_FLAG_PIN) continue;
+        uint32_t b0 = s->va;
         uint32_t b1 = b0 + s->alloc_len;
         if (s->lba == lba || (a0 < b1 && b0 < a1)) {
             s->lba = 0u;
@@ -357,24 +577,29 @@ static void ram8_store(uint32_t lba, uint32_t sz, uint32_t first4, uint32_t src_
         }
     }
     if (free_idx < 0) {
+        if (oldest_idx < 0) return;
         hdr->slots[oldest_idx].lba = 0u;
         hdr->evictions++;
         free_idx = oldest_idx;
     }
 
-    uint32_t *dst8 = (uint32_t *)(RAM8_ARENA_VA + pos);
-    uint32_t ck = wcopy_cksum(dst8, (const uint32_t *)src_va, alloc_len >> 2);
+    uint32_t ck = wcopy_cksum((uint32_t *)target_va, (const uint32_t *)src_va, alloc_len >> 2);
 
     ram8_slot_t *slot = &hdr->slots[free_idx];
     slot->lba       = lba;
     slot->size      = sz;
     slot->first4    = first4;
     slot->cksum     = ck;
-    slot->offset    = pos;
+    slot->va        = target_va;
     slot->alloc_len = alloc_len;
     slot->seq       = ++hdr->seq;
+    slot->flags     = flags;
 
-    hdr->head = a1;
+    if (flags & RAM8_FLAG_PIN) {
+        hdr->pin_head += alloc_len;
+    } else {
+        hdr->dyn_head = (target_va - RAM8_DYN_VA) + alloc_len;
+    }
     hdr->misses++;
 }
 
@@ -388,8 +613,9 @@ void sfa_cd_read_hook(int file_id, void *dst) {
     }
 
     uint32_t d = (uint32_t)dst;
-    if ((uint32_t)file_id < SFA_FTBL_CNT && (d & 3u) == 0u && d >= 0x80010000u && d < 0x80200000u) {
-        const sfa_ftbl_t *fe = &((const sfa_ftbl_t *)SFA_FTBL_ADDR)[(uint32_t)file_id];
+    uint32_t fid = (uint32_t)file_id;
+    if (fid < SFA_FTBL_CNT && (d & 3u) == 0u && d >= 0x80010000u && d < 0x80200000u) {
+        const sfa_ftbl_t *fe = &((const sfa_ftbl_t *)SFA_FTBL_ADDR)[fid];
         uint32_t lba    = fe->lba;
         uint32_t sz     = fe->size;
         uint32_t first4 = fe->first4;
@@ -397,12 +623,12 @@ void sfa_cd_read_hook(int file_id, void *dst) {
 
         if (lba != 0u && sz > 0u && alloc_len <= RAM8_MAX_FILE && d + alloc_len <= 0x80200000u) {
             ram8_hdr_t *hdr = ram8_get_hdr();
-            for (uint32_t i = 0; i < RAM8_MAX_SLOTS; i++) {
+            for (uint32_t i = 0u; i < RAM8_MAX_SLOTS; i++) {
                 ram8_slot_t *s = &hdr->slots[i];
                 if (s->lba == lba && s->size == sz && s->first4 == first4 &&
-                    s->alloc_len == alloc_len && (s->offset & 3u) == 0u &&
-                    s->offset + s->alloc_len <= RAM8_ARENA_SIZE) {
-                    const uint32_t *src8 = (const uint32_t *)(RAM8_ARENA_VA + s->offset);
+                    s->alloc_len == alloc_len && (s->va & 3u) == 0u &&
+                    s->va >= RAM8_PIN_VA && s->va + s->alloc_len <= RAM8_ARENA_END) {
+                    const uint32_t *src8 = (const uint32_t *)s->va;
                     uint32_t ck = wcopy_cksum((uint32_t *)d, src8, alloc_len >> 2);
                     if (ck == s->cksum && *(const volatile uint32_t *)d == first4) {
                         /* Verified cache hit! Stop CD-DA cleanly if audio was playing */
@@ -417,7 +643,7 @@ void sfa_cd_read_hook(int file_id, void *dst) {
                         *(volatile uint32_t *)SFA_CD_MODE        = 1u;
                         *(volatile uint8_t  *)SFA_CD_SHELL_ERR   = 0u;
                         *(volatile uint32_t *)SFA_CD_BGM_PLAYING = 0u;
-                        *(volatile uint32_t *)SFA_CD_FILE_ID     = (uint32_t)file_id;
+                        *(volatile uint32_t *)SFA_CD_FILE_ID     = fid;
                         *(volatile uint32_t *)SFA_CD_LBA         = lba;
                         *(volatile uint32_t *)SFA_CD_DST         = d;
                         *(volatile uint32_t *)SFA_CD_FILE_SIZE   = sz;
@@ -426,11 +652,20 @@ void sfa_cd_read_hook(int file_id, void *dst) {
                         *(volatile uint32_t *)SFA_CD_CUR_PTR     = d + alloc_len;
                         *(volatile uint32_t *)SFA_CD_LAST_WORD   = first4;
 
-                        psx_flush_cache();
-                        *(volatile uint32_t *)SFA_CD_STATUS      = 2u; /* DONE! */
-
+                        s->seq = ++hdr->seq;
                         hdr->hits++;
                         hdr->bytes_hit += sz;
+                        if (s->flags & RAM8_FLAG_PIN) hdr->pin_hits++;
+                        else hdr->dyn_hits++;
+
+                        /* If this is a DSM1 fighter CHR, pre-decode/reuse raw 128B tiles in upper RAM! */
+                        if (first4 == RAM8_DSM_MAGIC) {
+                            ram8_prepare_chr(lba, d, sz);
+                        } else {
+                            psx_flush_cache();
+                        }
+
+                        *(volatile uint32_t *)SFA_CD_STATUS      = 2u; /* DONE! */
                         return;
                     }
                     /* Checksum mismatch: invalidate slot and fall through to CD read */
@@ -440,6 +675,7 @@ void sfa_cd_read_hook(int file_id, void *dst) {
                 }
             }
             /* Cache miss: arm capture into 8 MB cache when original CD read finishes */
+            s_pend_fid    = fid;
             s_pend_lba    = lba;
             s_pend_sz     = sz;
             s_pend_first4 = first4;
@@ -455,7 +691,11 @@ int sfa_cd_done_hook(void) {
     if (*(volatile uint32_t *)SFA_CD_STATUS != 2u) return 0;
     if (s_pend_valid) {
         s_pend_valid = 0u;
-        ram8_store(s_pend_lba, s_pend_sz, s_pend_first4, s_pend_dst);
+        /* Store untouched DSM1 / file bytes FIRST (before ram8_prepare_chr stamps '8WAR'!) */
+        ram8_store(s_pend_fid, s_pend_lba, s_pend_sz, s_pend_first4, s_pend_dst);
+        if (s_pend_first4 == RAM8_DSM_MAGIC) {
+            ram8_prepare_chr(s_pend_lba, s_pend_dst, s_pend_sz);
+        }
     }
     return 1;
 }
