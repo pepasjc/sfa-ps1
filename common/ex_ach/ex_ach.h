@@ -27,6 +27,9 @@ typedef struct {
 /* Per-game port contract */
 extern const char      port_game_title[];
 extern const char      port_card_file[];
+extern const char      port_card_title[];
+extern const uint8_t   port_card_icon_2bpp[64];
+extern const uint16_t  port_card_pal4[4];
 extern const ach_def_t port_achs[];
 extern const uint8_t   port_ach_count;
 
@@ -38,6 +41,14 @@ uint32_t port_vblank_count(void);
 void     port_tick(uint8_t hidden_on, uint8_t inf_super_on, uint8_t ach_enabled);
 uint8_t  port_need_osd(void);
 void     port_draw_osd(int dw, int dh);
+uint8_t  port_card_mode(void);  /* 0=unsafe, 1=safe for _card_write, 2=idle (Mode Select/EX/Ach) */
+void     ex_zero(void *dst, uint32_t n);
+int      bios_open(const char *name, int mode);
+int      bios_read(int fd, void *buf, int n);
+int      bios_write(int fd, const void *buf, int n);
+int      bios_close(int fd);
+void    *bios_firstfile(const char *name, void *d);
+int      bios_card_write(int port, int sector, const void *buf);
 
 /* Option indices shared with native per-game menus */
 #define EX_OPT_HIDDEN   0u
@@ -56,6 +67,8 @@ uint8_t  ex_ach_get_opt(uint8_t opt_id);
 void     ex_ach_set_opt(uint8_t opt_id, uint8_t val);
 uint8_t  ex_ach_is_unlocked(uint8_t idx);
 void     ex_ach_get_totals(uint32_t *out_cnt, uint32_t *out_pts, uint32_t *out_max_pts);
+uint8_t  ex_mc_state(void);
+const char *ex_mc_text(void);
 /* Optional port hook: return non-zero when port renders its own native Mode Select / EX menu */
 uint8_t  port_in_native_menu(void);
 /* Optional port hook: render/clear 2-line achievement popup natively (zero DrawSync/GP0 cost).

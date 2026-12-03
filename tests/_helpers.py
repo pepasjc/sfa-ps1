@@ -37,12 +37,20 @@ def badge_green_pixels(img) -> int:
 
 
 def boot_to_modesel(emu) -> None:
+    nm = config.mips_prefix() + "nm"
+    mc_dbg_va = build_ex.nm_symbols(nm, str(paths.WORK / "sfa_ex.elf"))["g_mc_dbg"]
     emu.step(1800)
     for _ in range(40):
         emu.tap("start", 6, 45)
         if bright_frac(emu) > 0.18:
             break
     emu.tap("start", 6, 40)
+    # Wait for Mode Select fade-in + initial dedicated Memory Card load to finish cleanly
+    for _ in range(240):
+        if emu.u8(mc_dbg_va + 7) == 1:
+            break
+        emu.step(2)
+    emu.step(20)
 
 
 def wait_bright(emu, limit_steps: int = 900, step_size: int = 4) -> int:

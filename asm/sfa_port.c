@@ -186,6 +186,14 @@ typedef struct {
 
 const char port_game_title[] = "SFA1 FAST-LOAD";
 const char port_card_file[]  = "bu00:BASLUS-00197ACH";
+const char port_card_title[] = "SFA1 ACHIEVEMENTS";
+const uint16_t port_card_pal4[4] = { 0x0000u, 0x033Fu, 0x6BFFu, 0x2108u };
+const uint8_t port_card_icon_2bpp[64] = {
+    0x00u, 0x00u, 0x00u, 0x00u, 0x50u, 0x55u, 0x55u, 0x05u, 0x94u, 0x55u, 0x55u, 0x15u, 0x45u, 0x56u, 0x55u, 0x51u,
+    0x41u, 0x56u, 0x55u, 0x41u, 0x41u, 0x56u, 0x55u, 0x41u, 0x14u, 0x59u, 0x55u, 0x14u, 0x40u, 0x59u, 0x55u, 0x01u,
+    0x00u, 0x55u, 0x55u, 0x00u, 0x00u, 0x54u, 0x15u, 0x00u, 0x00u, 0x50u, 0x05u, 0x00u, 0x00u, 0x70u, 0x0Du, 0x00u,
+    0x00u, 0x5Cu, 0x35u, 0x00u, 0x00u, 0xFFu, 0xFFu, 0x00u, 0xC0u, 0xFFu, 0xFFu, 0x03u, 0xC0u, 0xFFu, 0xFFu, 0x03u,
+};
 
 /* 30-Achievement RetroAchievements SFA1 Arcade-Grade Set (400 Points total) */
 const ach_def_t port_achs[] = {
@@ -248,6 +256,8 @@ static uint8_t  s_ms_vs_dis;      /* cached VERSUS MODE disabled flag */
 static uint8_t  s_ex_sel;         /* 0..4 on EX OPTIONS */
 static uint8_t  s_ach_sel;        /* 0..port_ach_count-1 on ACHIEVEMENTS */
 static uint8_t  s_ach_scroll;     /* top visible row on ACHIEVEMENTS */
+static uint8_t  s_last_mc_st;     /* redraw EX/Ach page if hot-swapped MC changes status */
+static uint8_t  s_ms_frames;      /* frames Mode Select has been visible (let fade-in finish before mc_load) */
 
 /* Native 8x8 tilemap popup tracking (zero DrawSync, zero GP0 PIO!) */
 static uint8_t  s_pop_drawn;
@@ -742,6 +752,36 @@ static void sfa_clear_popup(void) {
     s_pop_drawn = 0u;
 }
 
+/* BIOS A0:28 bzero stub; open/read/write/close/firstfile/_card_write reuse SLUS_001.97's own stubs */
+__asm__(
+    ".set push\n\t"
+    ".set noreorder\n\t"
+    ".globl ex_zero\n"
+    "ex_zero:\n\t"
+    "addiu $t2, $zero, 0xA0\n\t"
+    "jr    $t2\n\t"
+    "addiu $t1, $zero, 0x28\n\t"
+    ".set pop\n"
+);
+
+int bios_open(const char *name, int mode)       { return ((int (*)(const char *, int))0x8013DECCu)(name, mode); }
+int bios_read(int fd, void *buf, int n)         { return ((int (*)(int, void *, int))0x8013DE8Cu)(fd, buf, n); }
+int bios_write(int fd, const void *buf, int n)  { return ((int (*)(int, const void *, int))0x8013DBFCu)(fd, buf, n); }
+int bios_close(int fd)                          { return ((int (*)(int))0x8013DBDCu)(fd); }
+void *bios_firstfile(const char *name, void *d) { return ((void *(*)(const char *, void *))0x8013DEECu)(name, d); }
+int bios_card_write(int port, int sec, const void *buf) {
+    return ((int (*)(int, int, const void *))0x8013DB0Cu)(port, sec, buf);
+}
+
+static void sfa_draw_mc_status(int row) {
+    const char *mc = ex_mc_text();
+    int len = str_len(mc);
+    if (!len) return;
+    int col = (48 - len) / 2;
+    if (col < 2) col = 2;
+    sfa_draw_str(SFA_TXT_8X8_FN, row, col, mc, (ex_mc_state() == 1u) ? PAL_GREEN : PAL_YELLOW);
+}
+
 /* ---------------- 1. Native 7-row MODE SELECT (16x16 brush font) ---------------- */
 
 static void sfa_draw_modesel(void) {
@@ -823,11 +863,13 @@ static void sfa_draw_ex_page(void) {
         }
     }
 
+    sfa_draw_mc_status(21);
     const char *d = descs[s_ex_sel];
     int dc = (48 - str_len(d)) / 2;
     if (dc < 2) dc = 2;
     sfa_draw_str(SFA_TXT_8X8_FN, 23, dc, d, PAL_YELLOW);
     sfa_draw_str(SFA_TXT_8X8_FN, 26, 8, "L/R:CHANGE   X:SELECT   TRI:BACK", PAL_GRAY);
+    s_last_mc_st = ex_mc_state();
 }
 
 /* ---------------- 3. Native ACHIEVEMENTS page (Capcom SFA1 typography!) ---------------- */
@@ -853,7 +895,7 @@ static void sfa_draw_ach_page(void) {
     append_str(p, " PTS");
     sfa_draw_str(SFA_TXT_8X8_FN, 4, 25, buf, PAL_YELLOW);
 
-    for (uint8_t r = 0; r < 8u; r++) {
+    for (uint8_t r = 0; r < 7u; r++) {
         uint8_t idx = (uint8_t)(s_ach_scroll + r);
         if (idx >= port_ach_count) break;
         int row = 6 + r * 2;
@@ -873,17 +915,19 @@ static void sfa_draw_ach_page(void) {
 
     if (s_ach_sel < port_ach_count) {
         int unl = ex_ach_is_unlocked(s_ach_sel);
-        sfa_draw_str(SFA_TXT_8X8_FN, 22, 5, port_achs[s_ach_sel].title, PAL_YELLOW);
-        sfa_draw_str(SFA_TXT_8X8_FN, 22, 34, unl ? "UNLOCKED" : "LOCKED",
+        sfa_draw_str(SFA_TXT_8X8_FN, 20, 5, port_achs[s_ach_sel].title, PAL_YELLOW);
+        sfa_draw_str(SFA_TXT_8X8_FN, 20, 34, unl ? "UNLOCKED" : "LOCKED",
                      unl ? PAL_GREEN : PAL_GRAY);
-        sfa_draw_str(SFA_TXT_8X8_FN, 24, 5, port_achs[s_ach_sel].desc, PAL_SILVER);
+        sfa_draw_str(SFA_TXT_8X8_FN, 22, 5, port_achs[s_ach_sel].desc, PAL_SILVER);
     }
 
+    sfa_draw_mc_status(24);
     sfa_draw_str(SFA_TXT_8X8_FN, 26, 5, "U/D:MOVE  L/R:PAGE  TRI:BACK", PAL_GRAY);
     p = osd_u32(buf, (uint32_t)(s_ach_sel + 1u));
     p = append_str(p, "/");
     osd_u32(p, port_ach_count);
     sfa_draw_str(SFA_TXT_8X8_FN, 26, 37, buf, PAL_SILVER);
+    s_last_mc_st = ex_mc_state();
 }
 
 /* ---------------- Mode Select state hooks (MS_TBL_0 & MS_TBL_1) ---------------- */
@@ -1033,14 +1077,14 @@ static void sfa_modesel_hook(void) {
         } else if (edge & EDGE_DOWN) {
             s_ach_sel = (uint8_t)((s_ach_sel + 1u) % port_ach_count);
         } else if (edge & EDGE_LEFT) {
-            s_ach_sel = (s_ach_sel >= 8u) ? (uint8_t)(s_ach_sel - 8u) : 0u;
+            s_ach_sel = (s_ach_sel >= 7u) ? (uint8_t)(s_ach_sel - 7u) : 0u;
         } else if (edge & EDGE_RIGHT) {
-            s_ach_sel = (uint8_t)(s_ach_sel + 8u);
+            s_ach_sel = (uint8_t)(s_ach_sel + 7u);
             if (s_ach_sel >= port_ach_count) s_ach_sel = (uint8_t)(port_ach_count - 1u);
         }
         if (s_ach_sel != old_sel) {
             if (s_ach_sel < s_ach_scroll) s_ach_scroll = s_ach_sel;
-            if (s_ach_sel >= s_ach_scroll + 8u) s_ach_scroll = (uint8_t)(s_ach_sel - 7u);
+            if (s_ach_sel >= s_ach_scroll + 7u) s_ach_scroll = (uint8_t)(s_ach_sel - 6u);
             sfa_sfx(0x32);
             sfa_draw_ach_page();
         }
@@ -1067,6 +1111,19 @@ uint16_t port_read_pad(void) {
 
 uint8_t port_in_native_menu(void) {
     return (s_modesel_alive > 0u) ? 1u : 0u;
+}
+
+uint8_t port_card_mode(void) {
+    /* Never run MC I/O while a CD data read is in flight */
+    if (*(volatile uint32_t *)SFA_CD_STATUS == 1u) return 0u;
+    /* 2 = idle (Mode Select faded in, or EX Options / Achievements open) */
+    if (s_modesel_alive > 0u && (s_ms_sub != 0u || (s_ms_drawn && s_ms_frames >= 25u))) return 2u;
+    /* 1 = safe for async _card_write during active non-CD gameplay */
+    uint8_t demo = *(volatile uint8_t *)DEMO_FLAG_ADDR;
+    uint8_t gact = *(volatile uint8_t *)GAME_ACTIVE_ADDR;
+    uint8_t bact = *(volatile uint8_t *)BATTLE_ACTIVE_ADDR;
+    if (demo == 0u && gact == 1u && (bact == 1u || bact == 3u)) return 1u;
+    return 0u;
 }
 
 uint8_t port_need_osd(void) {
@@ -1159,6 +1216,13 @@ void port_tick(uint8_t hidden_on, uint8_t inf_super_on, uint8_t ach_enabled) {
         if (s_modesel_alive == 0u) {
             s_ms_sub = 0u;
             s_ms_drawn = 0u;
+            s_ms_frames = 0u;
+        } else {
+            if (s_ms_drawn && s_ms_frames < 255u) s_ms_frames++;
+            if (s_ms_sub != 0u && ex_mc_state() != s_last_mc_st) {
+                if (s_ms_sub == 1u) sfa_draw_ex_page();
+                else if (s_ms_sub == 2u) sfa_draw_ach_page();
+            }
         }
     }
 
